@@ -8,7 +8,7 @@ const BORDER: Color32 = Color32::from_rgb(52, 56, 67);
 const MUTED: Color32 = Color32::from_rgb(163, 170, 183);
 const RED: Color32 = Color32::from_rgb(197, 48, 53);
 
-fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Response {
     egui::Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0_f32, BORDER))
@@ -17,7 +17,12 @@ fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             content(ui);
-        });
+        })
+        .response
+}
+
+fn constrain_content_width(ui: &mut egui::Ui) {
+    ui.set_max_width(ui.available_width().min(1200.0));
 }
 
 fn label(ui: &mut egui::Ui, text: &str) {
@@ -37,8 +42,9 @@ fn display_image(ui: &mut egui::Ui, image: &TextureHandle) {
 }
 
 impl Desktop {
-    fn share_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn share_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> egui::Response {
         card(ui, |ui| {
+            ui.set_min_height(260.0);
             label(ui, "ESTE DISPOSITIVO");
             ui.add_space(6.0);
             ui.heading("Compartir pantalla");
@@ -55,7 +61,8 @@ impl Desktop {
                 !self.busy && self.connection.is_none() && !self.monitors.is_empty(),
                 |ui| {
                     egui::ComboBox::from_id_salt("monitors")
-                        .width(ui.available_width().min(300.0))
+                        .width(ui.available_width())
+                        .truncate()
                         .selected_text(selected_name)
                         .show_ui(ui, |ui| {
                             for (index, monitor) in self.monitors.iter().enumerate() {
@@ -76,7 +83,8 @@ impl Desktop {
                 .unwrap_or_else(|| "Sin interfaz disponible".into());
             ui.add_enabled_ui(self.connection.is_none(), |ui| {
                 egui::ComboBox::from_id_salt("network_interface")
-                    .width(ui.available_width().min(300.0))
+                    .width(ui.available_width())
+                    .truncate()
                     .selected_text(selected)
                     .show_ui(ui, |ui| {
                         for (index, address) in self.addresses.iter().enumerate() {
@@ -106,7 +114,7 @@ impl Desktop {
                 if ui
                     .add_enabled(
                         !self.busy && self.connection.is_none(),
-                        egui::Button::new("Actualizar"),
+                        egui::Button::new("Actualizar").min_size(egui::vec2(0.0, 36.0)),
                     )
                     .clicked()
                 {
@@ -115,7 +123,7 @@ impl Desktop {
                 if ui
                     .add_enabled(
                         !self.busy && self.connection.is_none() && !self.monitors.is_empty(),
-                        egui::Button::new("Vista previa"),
+                        egui::Button::new("Vista previa").min_size(egui::vec2(0.0, 36.0)),
                     )
                     .clicked()
                 {
@@ -149,15 +157,22 @@ impl Desktop {
                 ui.add_space(10.0);
                 ui.label(RichText::new("Solicitud de acceso").strong().size(16.0));
                 label(ui, &format!("{peer} solicita ver tu pantalla"));
+                ui.checkbox(
+                    &mut self.request_clipboard,
+                    "Permitir portapapeles de texto",
+                );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.add(primary("Aceptar")).clicked() {
-                        if let Err(error) = reply.send(true) {
+                        if let Err(error) = reply.send(crate::network::Approval {
+                            accepted: true,
+                            clipboard: self.request_clipboard,
+                        }) {
                             self.error =
                                 Some(format!("La solicitud ya no está disponible: {error}"));
                         }
                     } else if ui.button("Rechazar").clicked() {
-                        if let Err(error) = reply.send(false) {
+                        if let Err(error) = reply.send(false.into()) {
                             self.error =
                                 Some(format!("La solicitud ya no está disponible: {error}"));
                         }
@@ -166,11 +181,12 @@ impl Desktop {
                     }
                 });
             }
-        });
+        })
     }
 
-    fn connect_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn connect_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> egui::Response {
         card(ui, |ui| {
+            ui.set_min_height(260.0);
             label(ui, "OTRO DISPOSITIVO");
             ui.add_space(6.0);
             ui.heading("Conectar");
@@ -185,15 +201,17 @@ impl Desktop {
                     .desired_width(ui.available_width()),
             );
             ui.add_space(12.0);
-            if ui
-                .add_enabled(
-                    self.connection.is_none() && !self.remote_invitation.trim().is_empty(),
-                    primary("Conectar"),
-                )
-                .clicked()
-            {
-                self.start_viewer(ctx);
-            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        self.connection.is_none() && !self.remote_invitation.trim().is_empty(),
+                        primary("Conectar"),
+                    )
+                    .clicked()
+                {
+                    self.start_viewer(ctx);
+                }
+            });
 
             ui.add_space(22.0);
             ui.separator();
@@ -215,6 +233,60 @@ impl Desktop {
                     label(ui, "No hay equipos disponibles.");
                 }
                 label(ui, "Para conectar necesitas su invitación.");
+            }
+        })
+    }
+
+    fn home_cards(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> [egui::Response; 2] {
+        if ui.available_width() >= 700.0 {
+            ui.columns(2, |columns| {
+                [
+                    self.share_card(&mut columns[0], ctx),
+                    self.connect_card(&mut columns[1], ctx),
+                ]
+            })
+        } else {
+            let share = self.share_card(ui, ctx);
+            ui.add_space(12.0);
+            let connect = self.connect_card(ui, ctx);
+            [share, connect]
+        }
+    }
+
+    fn clipboard_controls(&mut self, ui: &mut egui::Ui) {
+        if !self.clipboard_authorized {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.role == Some(SessionRole::Viewer) {
+                let previous = self.clipboard_enabled;
+                if ui
+                    .checkbox(&mut self.clipboard_enabled, "Permitir portapapeles")
+                    .changed()
+                {
+                    let result = self
+                        .connection
+                        .as_ref()
+                        .ok_or_else(|| "No hay una sesión activa".to_owned())
+                        .and_then(|connection| {
+                            connection.set_clipboard_permission(self.clipboard_enabled)
+                        });
+                    if let Err(error) = result {
+                        self.clipboard_enabled = previous;
+                        self.error = Some(error);
+                    } else if !self.clipboard_enabled {
+                        self.clipboard_available = false;
+                    }
+                }
+            }
+            if ui
+                .add_enabled(
+                    self.clipboard_available && self.clipboard_enabled,
+                    egui::Button::new("Enviar portapapeles"),
+                )
+                .clicked()
+            {
+                self.send_clipboard();
             }
         });
     }
@@ -249,7 +321,7 @@ impl eframe::App for Desktop {
             .frame(egui::Frame::new().fill(BG).inner_margin(24))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(1200.0);
+                    constrain_content_width(ui);
                     ui.heading(RichText::new("Escritorio remoto").size(26.0));
                     ui.add_space(18.0);
 
@@ -261,6 +333,7 @@ impl eframe::App for Desktop {
                                     self.disconnect();
                                 }
                             });
+                            self.clipboard_controls(ui);
                             if let Some(image) = &self.image {
                                 ui.add_space(12.0);
                                 display_image(ui, image);
@@ -270,18 +343,10 @@ impl eframe::App for Desktop {
                             }
                         });
                     } else {
-                        if ui.available_width() >= 700.0 {
-                            ui.columns(2, |columns| {
-                                self.share_card(&mut columns[0], ctx);
-                                self.connect_card(&mut columns[1], ctx);
-                            });
-                        } else {
-                            self.share_card(ui, ctx);
-                            ui.add_space(12.0);
-                            self.connect_card(ui, ctx);
-                        }
+                        self.home_cards(ui, ctx);
                         if self.connection.is_some() {
                             ui.add_space(12.0);
+                            self.clipboard_controls(ui);
                             if ui.button("Desconectar").clicked() {
                                 self.disconnect();
                             }
@@ -305,5 +370,66 @@ impl eframe::App for Desktop {
                     }
                 });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card_rects(width: f32, populated: bool) -> [egui::Rect; 2] {
+        let ctx = egui::Context::default();
+        let mut desktop = super::super::tests::desktop_without_monitor_events();
+        if populated {
+            desktop.monitors.push(crate::capture::MonitorInfo {
+                id: 1,
+                name: "Long monitor name ".repeat(30),
+            });
+            desktop.addresses.push("192.168.1.1".parse().unwrap());
+            desktop.invitation = "127desk:".to_owned() + &"a".repeat(500);
+        }
+        let mut rects = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 700.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().inner_margin(24))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        constrain_content_width(ui);
+                        let [share, connect] = desktop.home_cards(ui, ctx);
+                        rects = Some([share.rect, connect.rect]);
+                    });
+                });
+        });
+        rects.unwrap()
+    }
+
+    #[test]
+    fn cards_fit_the_window_and_stack_when_narrow() {
+        for width in [500.0, 750.0, 1000.0, 1600.0] {
+            let [share, connect] = card_rects(width, false);
+            assert!(share.right() <= width - 23.0, "share: {share:?}");
+            assert!(connect.right() <= width - 23.0, "connect: {connect:?}");
+            if width < 748.0 {
+                assert!(connect.top() > share.bottom());
+            } else {
+                assert!((share.top() - connect.top()).abs() < 1.0);
+                assert!(connect.left() >= share.right());
+                assert!((share.height() - connect.height()).abs() < 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn long_monitor_names_and_invitations_stay_inside_cards() {
+        let [share, connect] = card_rects(750.0, true);
+        assert!(share.right() <= connect.left());
+        assert!(connect.right() <= 727.0);
     }
 }

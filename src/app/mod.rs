@@ -41,7 +41,12 @@ pub(crate) struct Desktop {
     selected_address: usize,
     invitation: String,
     remote_invitation: String,
-    request: Option<(std::net::SocketAddr, Sender<bool>)>,
+    request: Option<(std::net::SocketAddr, Sender<network::Approval>)>,
+    request_clipboard: bool,
+    clipboard_authorized: bool,
+    clipboard_enabled: bool,
+    clipboard_available: bool,
+    clipboard: Option<arboard::Clipboard>,
     network_status: String,
 }
 
@@ -79,6 +84,11 @@ impl Desktop {
             invitation: String::new(),
             remote_invitation: String::new(),
             request: None,
+            request_clipboard: false,
+            clipboard_authorized: false,
+            clipboard_enabled: false,
+            clipboard_available: false,
+            clipboard: None,
             network_status: "Sin conexión".into(),
         };
         desktop.refresh(ctx);
@@ -155,12 +165,45 @@ impl Desktop {
             connection.cancel();
             self.request = None;
             self.invitation.clear();
+            self.clipboard_enabled = false;
+            self.clipboard_available = false;
             self.network_status = "Desconectando...".into();
             if let Some(discovery) = &mut self.discovery {
                 if let Err(error) = discovery.unadvertise() {
                     self.discovery_error = Some(error);
                 }
             }
+        }
+    }
+
+    fn clipboard(&mut self) -> Result<&mut arboard::Clipboard, String> {
+        if self.clipboard.is_none() {
+            self.clipboard = Some(
+                arboard::Clipboard::new()
+                    .map_err(|error| format!("No se pudo abrir el portapapeles: {error}"))?,
+            );
+        }
+        self.clipboard
+            .as_mut()
+            .ok_or_else(|| "No se pudo abrir el portapapeles".into())
+    }
+
+    fn send_clipboard(&mut self) {
+        let result = self
+            .clipboard()
+            .and_then(|clipboard| {
+                clipboard
+                    .get_text()
+                    .map_err(|error| format!("No se pudo leer el portapapeles: {error}"))
+            })
+            .and_then(|text| {
+                self.connection
+                    .as_ref()
+                    .ok_or_else(|| "No hay una sesión activa".to_owned())?
+                    .send_clipboard(text)
+            });
+        if let Err(error) = result {
+            self.error = Some(error);
         }
     }
 
@@ -206,6 +249,7 @@ impl Desktop {
                         !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
                     }) {
                         self.request = Some((peer, reply));
+                        self.request_clipboard = false;
                         self.network_status = "Solicitud de acceso".into();
                     }
                 }
@@ -217,12 +261,14 @@ impl Desktop {
                         self.network_status = status;
                     }
                 }
-                network::Event::Sharing(peer) => {
+                network::Event::Sharing { peer, clipboard } => {
                     if self.connection.as_ref().is_some_and(|connection| {
                         !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
                     }) {
                         self.network_status = format!("Compartiendo con {peer}");
                         self.invitation.clear();
+                        self.clipboard_authorized = clipboard;
+                        self.clipboard_enabled = clipboard;
                     }
                     if let Some(discovery) = &mut self.discovery {
                         if let Err(error) = discovery.unadvertise() {
@@ -230,14 +276,49 @@ impl Desktop {
                         }
                     }
                 }
+                network::Event::ClipboardAuthorized(authorized) => {
+                    self.clipboard_authorized = authorized;
+                }
+                network::Event::ClipboardAvailable(available) => {
+                    self.clipboard_available = available;
+                }
+                network::Event::ClipboardReceived(text) => {
+                    if !self.connection.as_ref().is_some_and(|connection| {
+                        !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                    }) {
+                        continue;
+                    }
+                    if self.clipboard_authorized && self.clipboard_enabled {
+                        if let Err(error) = self.clipboard().and_then(|clipboard| {
+                            clipboard.set_text(text).map_err(|error| {
+                                format!("No se pudo escribir el portapapeles: {error}")
+                            })
+                        }) {
+                            self.error = Some(error);
+                        }
+                    } else {
+                        self.error =
+                            Some("Se recibió texto sin permiso para el portapapeles".into());
+                    }
+                }
+                network::Event::FeatureError(error) => self.error = Some(error),
                 network::Event::Finished(result) => {
                     self.connection = None;
                     self.role = None;
                     self.invitation.clear();
                     self.request = None;
+                    self.request_clipboard = false;
+                    self.clipboard_authorized = false;
+                    self.clipboard_enabled = false;
+                    self.clipboard_available = false;
                     while self.frame_receiver.try_recv().is_ok() {}
                     self.image = None;
-                    self.network_status = "Sin conexión".into();
+                    self.network_status = match &result {
+                        Ok(network::EndReason::ConnectionEnded) => {
+                            "El otro equipo se desconectó o se perdió la conexión".into()
+                        }
+                        _ => "Sin conexión".into(),
+                    };
                     if let Some(discovery) = &mut self.discovery {
                         if let Err(error) = discovery.unadvertise() {
                             self.discovery_error = Some(error);
@@ -276,7 +357,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    fn desktop_without_monitor_events() -> Desktop {
+    pub(super) fn desktop_without_monitor_events() -> Desktop {
         let (sender, receiver) = mpsc::channel();
         let (network_sender, network_receiver) = mpsc::channel();
         let (frame_sender, frame_receiver) = mpsc::sync_channel(1);
@@ -301,6 +382,11 @@ mod tests {
             invitation: String::new(),
             remote_invitation: String::new(),
             request: None,
+            request_clipboard: false,
+            clipboard_authorized: false,
+            clipboard_enabled: false,
+            clipboard_available: false,
+            clipboard: None,
             network_status: "Sin conexión".into(),
         }
     }
@@ -340,7 +426,7 @@ mod tests {
 
         desktop
             .network_sender
-            .send(network::Event::Finished(Ok(())))
+            .send(network::Event::Finished(Ok(network::EndReason::Local)))
             .unwrap();
         desktop.process_events(&ctx);
         assert!(desktop.invitation.is_empty());
@@ -413,5 +499,46 @@ mod tests {
         assert!(desktop.request.is_none());
         assert_eq!(desktop.network_status, "Desconectando...");
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn remote_disconnect_is_shown_as_status_not_error() {
+        let ctx = egui::Context::default();
+        let mut desktop = desktop_without_monitor_events();
+        desktop
+            .network_sender
+            .send(network::Event::Finished(Ok(
+                network::EndReason::ConnectionEnded,
+            )))
+            .unwrap();
+        desktop.process_events(&ctx);
+        assert_eq!(
+            desktop.network_status,
+            "El otro equipo se desconectó o se perdió la conexión"
+        );
+        assert!(desktop.error.is_none());
+    }
+
+    #[test]
+    fn clipboard_is_not_written_after_disconnect() {
+        let ctx = egui::Context::default();
+        let mut desktop = desktop_without_monitor_events();
+        let (unused_tx, _unused_rx) = mpsc::channel();
+        desktop.connection = Some(network::host(
+            Ipv4Addr::LOCALHOST,
+            0,
+            unused_tx,
+            ctx.clone(),
+        ));
+        desktop.clipboard_authorized = true;
+        desktop.clipboard_enabled = true;
+        desktop.disconnect();
+        desktop
+            .network_sender
+            .send(network::Event::ClipboardReceived("ignored".into()))
+            .unwrap();
+        desktop.process_events(&ctx);
+        assert!(desktop.clipboard.is_none());
+        assert!(!desktop.clipboard_enabled);
     }
 }
