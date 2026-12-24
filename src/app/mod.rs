@@ -31,8 +31,7 @@ pub(crate) struct Desktop {
     receiver: Receiver<Event>,
     network_sender: Sender<network::Event>,
     network_receiver: Receiver<network::Event>,
-    frame_sender: mpsc::SyncSender<egui::ColorImage>,
-    frame_receiver: Receiver<egui::ColorImage>,
+    frames: network::LatestFrame,
     connection: Option<network::Handle>,
     role: Option<SessionRole>,
     discovery: Option<Discovery>,
@@ -43,10 +42,19 @@ pub(crate) struct Desktop {
     remote_invitation: String,
     request: Option<(std::net::SocketAddr, Sender<network::Approval>)>,
     request_clipboard: bool,
+    request_mouse: bool,
     clipboard_authorized: bool,
     clipboard_enabled: bool,
     clipboard_available: bool,
     clipboard: Option<arboard::Clipboard>,
+    features_available: bool,
+    mouse_authorized: bool,
+    mouse_enabled: bool,
+    mouse_pressed: [bool; 3],
+    last_mouse_move: Option<std::time::Instant>,
+    pending_mouse_move: Option<(u16, u16)>,
+    file_offer: Option<(String, u64)>,
+    transfer_status: String,
     network_status: String,
 }
 
@@ -54,7 +62,7 @@ impl Desktop {
     pub(crate) fn new(ctx: &egui::Context) -> Self {
         let (sender, receiver) = mpsc::channel();
         let (network_sender, network_receiver) = mpsc::channel();
-        let (frame_sender, frame_receiver) = mpsc::sync_channel(1);
+        let frames = network::LatestFrame::default();
         let (addresses, network_error) = match network::addresses() {
             Ok(addresses) => (addresses, None),
             Err(error) => (Vec::new(), Some(error)),
@@ -73,8 +81,7 @@ impl Desktop {
             receiver,
             network_sender,
             network_receiver,
-            frame_sender,
-            frame_receiver,
+            frames,
             connection: None,
             role: None,
             discovery,
@@ -85,10 +92,19 @@ impl Desktop {
             remote_invitation: String::new(),
             request: None,
             request_clipboard: false,
+            request_mouse: false,
             clipboard_authorized: false,
             clipboard_enabled: false,
             clipboard_available: false,
             clipboard: None,
+            features_available: false,
+            mouse_authorized: false,
+            mouse_enabled: false,
+            mouse_pressed: [false; 3],
+            last_mouse_move: None,
+            pending_mouse_move: None,
+            file_offer: None,
+            transfer_status: String::new(),
             network_status: "Sin conexión".into(),
         };
         desktop.refresh(ctx);
@@ -155,7 +171,7 @@ impl Desktop {
         self.connection = Some(network::viewer(
             std::mem::take(&mut self.remote_invitation),
             self.network_sender.clone(),
-            self.frame_sender.clone(),
+            self.frames.clone(),
             ctx.clone(),
         ));
     }
@@ -167,6 +183,9 @@ impl Desktop {
             self.invitation.clear();
             self.clipboard_enabled = false;
             self.clipboard_available = false;
+            self.mouse_enabled = false;
+            self.pending_mouse_move = None;
+            self.file_offer = None;
             self.network_status = "Desconectando...".into();
             if let Some(discovery) = &mut self.discovery {
                 if let Err(error) = discovery.unadvertise() {
@@ -250,6 +269,7 @@ impl Desktop {
                     }) {
                         self.request = Some((peer, reply));
                         self.request_clipboard = false;
+                        self.request_mouse = false;
                         self.network_status = "Solicitud de acceso".into();
                     }
                 }
@@ -301,17 +321,57 @@ impl Desktop {
                             Some("Se recibió texto sin permiso para el portapapeles".into());
                     }
                 }
+                network::Event::FeaturesAvailable => {
+                    if self.connection.as_ref().is_some_and(|connection| {
+                        !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                    }) {
+                        self.features_available = true;
+                    }
+                }
+                network::Event::MouseAuthorized(authorized) => {
+                    if self.connection.as_ref().is_some_and(|connection| {
+                        !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                    }) {
+                        self.mouse_authorized = authorized;
+                    }
+                }
+                network::Event::MouseRevoked => {
+                    self.mouse_authorized = false;
+                    self.mouse_enabled = false;
+                    self.mouse_pressed = [false; 3];
+                    self.pending_mouse_move = None;
+                }
+                network::Event::FileOffer { name, size } => {
+                    if self.connection.as_ref().is_some_and(|connection| {
+                        !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                    }) {
+                        self.file_offer = Some((name, size));
+                    }
+                }
+                network::Event::TransferStatus(status) => self.transfer_status = status,
                 network::Event::FeatureError(error) => self.error = Some(error),
                 network::Event::Finished(result) => {
+                    let partial_file = self.transfer_status == "Recibiendo archivo";
                     self.connection = None;
                     self.role = None;
                     self.invitation.clear();
                     self.request = None;
                     self.request_clipboard = false;
+                    self.request_mouse = false;
                     self.clipboard_authorized = false;
                     self.clipboard_enabled = false;
                     self.clipboard_available = false;
-                    while self.frame_receiver.try_recv().is_ok() {}
+                    self.features_available = false;
+                    self.mouse_authorized = false;
+                    self.mouse_enabled = false;
+                    self.mouse_pressed = [false; 3];
+                    self.last_mouse_move = None;
+                    self.pending_mouse_move = None;
+                    self.file_offer = None;
+                    self.transfer_status.clear();
+                    if let Err(error) = self.frames.take() {
+                        self.error = Some(error);
+                    }
                     self.image = None;
                     self.network_status = match &result {
                         Ok(network::EndReason::ConnectionEnded) => {
@@ -327,15 +387,26 @@ impl Desktop {
                     if let Err(error) = result {
                         self.error = Some(error);
                     }
+                    if partial_file {
+                        let warning = "La transferencia se interrumpió; el archivo incompleto permanece en el destino.";
+                        self.error = Some(match self.error.take() {
+                            Some(error) => format!("{error} {warning}"),
+                            None => warning.into(),
+                        });
+                    }
                 }
             }
         }
-        while let Ok(frame) = self.frame_receiver.try_recv() {
-            if let Some(texture) = &mut self.image {
-                texture.set(frame, Default::default());
-            } else {
-                self.image = Some(ctx.load_texture("pantalla", frame, Default::default()));
+        match self.frames.take() {
+            Ok(Some(frame)) => {
+                if let Some(texture) = &mut self.image {
+                    texture.set(frame, Default::default());
+                } else {
+                    self.image = Some(ctx.load_texture("pantalla", frame, Default::default()));
+                }
             }
+            Ok(None) => {}
+            Err(error) => self.error = Some(error),
         }
         if let Some(discovery) = &mut self.discovery {
             if let Err(error) = discovery.poll() {
@@ -360,7 +431,7 @@ mod tests {
     pub(super) fn desktop_without_monitor_events() -> Desktop {
         let (sender, receiver) = mpsc::channel();
         let (network_sender, network_receiver) = mpsc::channel();
-        let (frame_sender, frame_receiver) = mpsc::sync_channel(1);
+        let frames = network::LatestFrame::default();
         Desktop {
             monitors: Vec::new(),
             selected: 0,
@@ -371,8 +442,7 @@ mod tests {
             receiver,
             network_sender,
             network_receiver,
-            frame_sender,
-            frame_receiver,
+            frames,
             connection: None,
             role: None,
             discovery: None,
@@ -383,10 +453,19 @@ mod tests {
             remote_invitation: String::new(),
             request: None,
             request_clipboard: false,
+            request_mouse: false,
             clipboard_authorized: false,
             clipboard_enabled: false,
             clipboard_available: false,
             clipboard: None,
+            features_available: false,
+            mouse_authorized: false,
+            mouse_enabled: false,
+            mouse_pressed: [false; 3],
+            last_mouse_move: None,
+            pending_mouse_move: None,
+            file_offer: None,
+            transfer_status: String::new(),
             network_status: "Sin conexión".into(),
         }
     }
@@ -415,8 +494,8 @@ mod tests {
             })
             .unwrap();
         desktop
-            .frame_sender
-            .send(egui::ColorImage::filled([1, 1], Color32::WHITE))
+            .frames
+            .put(egui::ColorImage::filled([1, 1], Color32::WHITE))
             .unwrap();
         desktop.process_events(&ctx);
         assert_eq!(desktop.invitation, "invitación");

@@ -4,6 +4,7 @@ mod app;
 mod capture;
 mod discovery;
 mod network;
+mod remote_mouse;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {

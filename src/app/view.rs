@@ -35,10 +35,14 @@ fn primary(text: &str) -> egui::Button<'_> {
         .min_size(egui::vec2(128.0, 36.0))
 }
 
-fn display_image(ui: &mut egui::Ui, image: &TextureHandle) {
+fn display_image(ui: &mut egui::Ui, image: &TextureHandle) -> egui::Response {
     let size = image.size_vec2();
     let scale = (ui.available_width() / size.x).min(1.0);
-    ui.add(egui::Image::new(image).fit_to_exact_size(size * scale));
+    ui.add(
+        egui::Image::new(image)
+            .fit_to_exact_size(size * scale)
+            .sense(egui::Sense::click_and_drag()),
+    )
 }
 
 impl Desktop {
@@ -161,12 +165,14 @@ impl Desktop {
                     &mut self.request_clipboard,
                     "Permitir portapapeles de texto",
                 );
+                ui.checkbox(&mut self.request_mouse, "Permitir control del mouse");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.add(primary("Aceptar")).clicked() {
                         if let Err(error) = reply.send(crate::network::Approval {
                             accepted: true,
                             clipboard: self.request_clipboard,
+                            mouse: self.request_mouse,
                         }) {
                             self.error =
                                 Some(format!("La solicitud ya no está disponible: {error}"));
@@ -290,6 +296,187 @@ impl Desktop {
             }
         });
     }
+
+    fn feature_controls(&mut self, ui: &mut egui::Ui) {
+        if !self.features_available {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.role == Some(SessionRole::Viewer) {
+                if self.mouse_authorized {
+                    if ui
+                        .checkbox(&mut self.mouse_enabled, "Controlar mouse")
+                        .changed()
+                        && !self.mouse_enabled
+                    {
+                        self.release_mouse();
+                    }
+                }
+                if ui.button("Enviar archivo").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Seleccionar archivo para enviar")
+                        .pick_file()
+                    {
+                        if let Some(connection) = &self.connection {
+                            if let Err(error) = connection.offer_file(path) {
+                                self.error = Some(error);
+                            }
+                        }
+                    }
+                }
+            } else if self.mouse_authorized && ui.button("Revocar control del mouse").clicked() {
+                if let Some(connection) = &self.connection {
+                    match connection.revoke_mouse() {
+                        Ok(()) => self.mouse_authorized = false,
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+            }
+        });
+        if let Some((name, size)) = self.file_offer.clone() {
+            ui.label(format!("Archivo solicitado: {name} ({size} bytes)"));
+            ui.horizontal(|ui| {
+                if ui.button("Elegir destino y aceptar").clicked() {
+                    let path = rfd::FileDialog::new()
+                        .set_title("Guardar archivo recibido")
+                        .set_file_name(name)
+                        .save_file();
+                    if let Some(connection) = &self.connection {
+                        match connection.file_decision(path) {
+                            Ok(()) => self.file_offer = None,
+                            Err(error) => self.error = Some(error),
+                        }
+                    }
+                }
+                if ui.button("Rechazar archivo").clicked() {
+                    if let Some(connection) = &self.connection {
+                        match connection.file_decision(None) {
+                            Ok(()) => self.file_offer = None,
+                            Err(error) => self.error = Some(error),
+                        }
+                    }
+                }
+            });
+        }
+        if !self.transfer_status.is_empty() {
+            label(ui, &self.transfer_status);
+        }
+    }
+
+    fn release_mouse(&mut self) {
+        self.pending_mouse_move = None;
+        for index in 0..3 {
+            if self.mouse_pressed[index] {
+                if let Some(connection) = &self.connection {
+                    if let Err(error) = connection.mouse_button(index as u8, false) {
+                        self.error = Some(error);
+                        self.disconnect();
+                        break;
+                    }
+                }
+                self.mouse_pressed[index] = false;
+            }
+        }
+    }
+
+    fn remote_pointer(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        if !self.mouse_enabled || !self.mouse_authorized {
+            return;
+        }
+        let events = ui.input(|input| input.events.clone());
+        for event in events {
+            match event {
+                egui::Event::PointerMoved(pos)
+                    if rect.contains(pos) || self.mouse_pressed.iter().any(|pressed| *pressed) =>
+                {
+                    self.pending_mouse_move = Some(pointer_coordinates(rect, pos));
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    let index = match button {
+                        egui::PointerButton::Primary => 0,
+                        egui::PointerButton::Secondary => 1,
+                        egui::PointerButton::Middle => 2,
+                        _ => continue,
+                    };
+                    if (pressed && rect.contains(pos)) || (!pressed && self.mouse_pressed[index]) {
+                        let (x, y) = pointer_coordinates(rect, pos);
+                        if let Some(connection) = &self.connection {
+                            let result = connection
+                                .mouse_move(x, y)
+                                .and_then(|_| connection.mouse_button(index as u8, pressed));
+                            if let Err(error) = result {
+                                self.error = Some(error);
+                                self.disconnect();
+                                return;
+                            }
+                        }
+                        self.mouse_pressed[index] = pressed;
+                        self.pending_mouse_move = None;
+                        self.last_mouse_move = Some(std::time::Instant::now());
+                    }
+                }
+                egui::Event::MouseWheel { delta, .. } if delta.y != 0.0 => {
+                    if let Some(pos) = ui.input(|input| input.pointer.hover_pos()) {
+                        if rect.contains(pos) {
+                            let (x, y) = pointer_coordinates(rect, pos);
+                            let steps = if delta.y > 0.0 { -1 } else { 1 };
+                            if let Some(connection) = &self.connection {
+                                let result = connection
+                                    .mouse_move(x, y)
+                                    .and_then(|_| connection.mouse_scroll(steps));
+                                if let Err(error) = result {
+                                    self.error = Some(error);
+                                    self.disconnect();
+                                    return;
+                                }
+                            }
+                            self.pending_mouse_move = None;
+                            self.last_mouse_move = Some(std::time::Instant::now());
+                            ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+                        }
+                    }
+                    if let Some((x, y)) = self.pending_mouse_move {
+                        let now = std::time::Instant::now();
+                        let remaining =
+                            self.last_mouse_move
+                                .map_or(std::time::Duration::ZERO, |last| {
+                                    std::time::Duration::from_millis(50)
+                                        .saturating_sub(now.duration_since(last))
+                                });
+                        if remaining.is_zero() {
+                            if let Some(connection) = &self.connection {
+                                if let Err(error) = connection.mouse_move(x, y) {
+                                    self.error = Some(error);
+                                    self.disconnect();
+                                    return;
+                                }
+                            }
+                            self.pending_mouse_move = None;
+                            self.last_mouse_move = Some(now);
+                        } else {
+                            ui.ctx().request_repaint_after(remaining);
+                        }
+                    }
+                }
+                egui::Event::WindowFocused(false) => self.release_mouse(),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn pointer_coordinates(rect: egui::Rect, pos: egui::Pos2) -> (u16, u16) {
+    let x = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+    let y = ((pos.y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+    (
+        (x * f32::from(u16::MAX)).round() as u16,
+        (y * f32::from(u16::MAX)).round() as u16,
+    )
 }
 
 impl eframe::App for Desktop {
@@ -334,9 +521,11 @@ impl eframe::App for Desktop {
                                 }
                             });
                             self.clipboard_controls(ui);
+                            self.feature_controls(ui);
                             if let Some(image) = &self.image {
                                 ui.add_space(12.0);
-                                display_image(ui, image);
+                                let response = display_image(ui, image);
+                                self.remote_pointer(ui, response.rect);
                             } else {
                                 ui.add_space(20.0);
                                 label(ui, &self.network_status);
@@ -347,6 +536,7 @@ impl eframe::App for Desktop {
                         if self.connection.is_some() {
                             ui.add_space(12.0);
                             self.clipboard_controls(ui);
+                            self.feature_controls(ui);
                             if ui.button("Desconectar").clicked() {
                                 self.disconnect();
                             }
@@ -376,6 +566,17 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_coordinates_follow_and_clamp_to_image() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(200.0, 100.0));
+        assert_eq!(pointer_coordinates(rect, rect.min), (0, 0));
+        assert_eq!(pointer_coordinates(rect, rect.max), (u16::MAX, u16::MAX));
+        assert_eq!(
+            pointer_coordinates(rect, egui::pos2(-10.0, 200.0)),
+            (0, u16::MAX)
+        );
+    }
 
     fn card_rects(width: f32, populated: bool) -> [egui::Rect; 2] {
         let ctx = egui::Context::default();

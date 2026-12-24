@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+mod extra;
+
 const MAX_INVITE: usize = 8192;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_CLIPBOARD: usize = 64 * 1024;
@@ -52,6 +54,14 @@ pub enum Event {
     ClipboardAuthorized(bool),
     ClipboardAvailable(bool),
     ClipboardReceived(String),
+    MouseAuthorized(bool),
+    MouseRevoked,
+    FeaturesAvailable,
+    FileOffer {
+        name: String,
+        size: u64,
+    },
+    TransferStatus(String),
     FeatureError(String),
     Finished(Result<EndReason, String>),
 }
@@ -60,11 +70,13 @@ pub enum Event {
 pub struct Approval {
     pub accepted: bool,
     pub clipboard: bool,
+    pub mouse: bool,
 }
 
 enum Command {
     ClipboardPermission(bool),
     Clipboard(String),
+    Extra(extra::Command),
 }
 
 impl From<bool> for Approval {
@@ -72,6 +84,7 @@ impl From<bool> for Approval {
         Self {
             accepted,
             clipboard: false,
+            mouse: false,
         }
     }
 }
@@ -123,6 +136,34 @@ pub struct Handle {
     commands: SyncSender<Command>,
 }
 
+#[derive(Clone, Default)]
+pub struct LatestFrame(Arc<Mutex<Option<egui::ColorImage>>>);
+
+impl LatestFrame {
+    pub fn put(&self, image: egui::ColorImage) -> Result<(), String> {
+        *self.0.lock().map_err(|_| "Error interno de imagen")? = Some(image);
+        Ok(())
+    }
+
+    pub fn take(&self) -> Result<Option<egui::ColorImage>, String> {
+        Ok(self.0.lock().map_err(|_| "Error interno de imagen")?.take())
+    }
+
+    #[cfg(test)]
+    fn recv_timeout(&self, timeout: Duration) -> Result<egui::ColorImage, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(frame) = self.take()? {
+                return Ok(frame);
+            }
+            if Instant::now() >= deadline {
+                return Err("Tiempo de espera agotado".into());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 impl Drop for Handle {
     fn drop(&mut self) {
         self.cancel();
@@ -143,6 +184,36 @@ impl Handle {
         self.commands
             .try_send(Command::Clipboard(text))
             .map_err(|error| format!("No se pudo enviar el portapapeles: {error}"))
+    }
+
+    fn extra(&self, command: extra::Command) -> Result<(), String> {
+        self.commands
+            .try_send(Command::Extra(command))
+            .map_err(|error| format!("No se pudo enviar la acción: {error}"))
+    }
+
+    pub fn mouse_move(&self, x: u16, y: u16) -> Result<(), String> {
+        self.extra(extra::Command::MouseMove(x, y))
+    }
+
+    pub fn mouse_button(&self, button: u8, pressed: bool) -> Result<(), String> {
+        self.extra(extra::Command::MouseButton(button, pressed))
+    }
+
+    pub fn mouse_scroll(&self, steps: i8) -> Result<(), String> {
+        self.extra(extra::Command::MouseScroll(steps))
+    }
+
+    pub fn revoke_mouse(&self) -> Result<(), String> {
+        self.extra(extra::Command::RevokeMouse)
+    }
+
+    pub fn offer_file(&self, path: std::path::PathBuf) -> Result<(), String> {
+        self.extra(extra::Command::OfferFile(path))
+    }
+
+    pub fn file_decision(&self, path: Option<std::path::PathBuf>) -> Result<(), String> {
+        self.extra(extra::Command::FileDecision(path))
     }
 
     pub fn cancel(&self) {
@@ -242,47 +313,72 @@ struct FrameReader {
 
 impl FrameReader {
     fn poll<R: Read>(&mut self, stream: &mut R) -> Result<Option<Vec<u8>>, FrameError> {
-        let target = if self.header_len < self.header.len() {
-            &mut self.header[self.header_len..]
-        } else {
-            &mut self.body[self.body_len..]
-        };
-        let count = match stream.read(target) {
-            Ok(0) => {
-                return Err(FrameError::Io(
-                    "recepción",
-                    io::ErrorKind::UnexpectedEof.into(),
-                ))
-            }
-            Ok(count) => count,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Ok(None)
-            }
-            Err(error) => return Err(FrameError::Io("recepción", error)),
-        };
-        if self.header_len < self.header.len() {
-            self.header_len += count;
-            if self.header_len == self.header.len() {
-                let len = u32::from_be_bytes(self.header) as usize;
-                if len == 0 || len > MAX_FRAME {
-                    return Err(FrameError::InvalidLength);
+        loop {
+            let target = if self.header_len < self.header.len() {
+                &mut self.header[self.header_len..]
+            } else {
+                &mut self.body[self.body_len..]
+            };
+            let count = match stream.read(target) {
+                Ok(0) => {
+                    return Err(FrameError::Io(
+                        "recepción",
+                        io::ErrorKind::UnexpectedEof.into(),
+                    ))
                 }
-                self.body.resize(len, 0);
-            }
-        } else {
-            self.body_len += count;
-            if self.body_len == self.body.len() {
-                self.header_len = 0;
-                self.body_len = 0;
-                return Ok(Some(std::mem::take(&mut self.body)));
+                Ok(count) => count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None)
+                }
+                Err(error) => return Err(FrameError::Io("recepción", error)),
+            };
+            if self.header_len < self.header.len() {
+                self.header_len += count;
+                if self.header_len == self.header.len() {
+                    let len = u32::from_be_bytes(self.header) as usize;
+                    if len == 0 || len > MAX_FRAME {
+                        return Err(FrameError::InvalidLength);
+                    }
+                    self.body.resize(len, 0);
+                }
+            } else {
+                self.body_len += count;
+                if self.body_len == self.body.len() {
+                    self.header_len = 0;
+                    self.body_len = 0;
+                    return Ok(Some(std::mem::take(&mut self.body)));
+                }
             }
         }
-        Ok(None)
+    }
+}
+
+fn receive_until<R: Read>(
+    stream: &mut R,
+    stop: &AtomicBool,
+    max: usize,
+    timeout: Duration,
+) -> Result<Option<Vec<u8>>, FrameError> {
+    let deadline = Instant::now() + timeout;
+    let mut reader = FrameReader::default();
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        if Instant::now() >= deadline {
+            return Err(FrameError::Io("recepción", io::ErrorKind::TimedOut.into()));
+        }
+        if let Some(packet) = reader.poll(stream)? {
+            if packet.len() > max {
+                return Err(FrameError::InvalidLength);
+            }
+            return Ok(Some(packet));
+        }
     }
 }
 
@@ -293,6 +389,7 @@ struct Control {
     local_permission: bool,
     peer_permission: bool,
     viewer: bool,
+    extra: Option<extra::Extra>,
 }
 
 impl Control {
@@ -340,11 +437,33 @@ impl Control {
                     packet.extend_from_slice(text.as_bytes());
                     send_frame(stream, &packet)?;
                 }
+                Command::Extra(command) => {
+                    if let Some(extra) = &mut self.extra {
+                        extra.command(stream, command, tx, ctx)?;
+                    } else {
+                        emit(
+                            tx,
+                            ctx,
+                            Event::FeatureError(
+                                "La versión del otro equipo no admite esta función".into(),
+                            ),
+                        )
+                        .map_err(|_| FrameError::InvalidMessage("La ventana se cerró"))?;
+                    }
+                }
             }
+        }
+        if let Some(extra) = &mut self.extra {
+            extra.send_chunk(stream, tx, ctx)?;
         }
         let Some(packet) = self.reader.poll(stream)? else {
             return Ok(None);
         };
+        if let Some(extra) = &mut self.extra {
+            if extra.packet(stream, &packet, tx, ctx)? {
+                return Ok(None);
+            }
+        }
         match packet.split_first() {
             Some((b'P', [permission])) if !self.viewer && *permission <= 1 => {
                 self.peer_permission = *permission == 1 && self.authorized;
@@ -394,7 +513,7 @@ fn parse_invite(encoded: &str) -> Result<Invite, String> {
         let data = URL_SAFE_NO_PAD
             .decode(compact)
             .map_err(|_| "Invitación inválida")?;
-        if data.len() < 25 || !matches!(data[0], 2 | 3) {
+        if data.len() < 25 || !matches!(data[0], 2 | 3 | 4) {
             return Err("Invitación inválida".into());
         }
         let ip = Ipv4Addr::new(data[1], data[2], data[3], data[4]);
@@ -416,7 +535,7 @@ fn parse_invite(encoded: &str) -> Result<Invite, String> {
             .map_err(|_| "Invitación inválida")?;
         serde_json::from_slice(&decoded).map_err(|_| "Invitación inválida")?
     };
-    if !matches!(invite.version, 1 | 2 | 3)
+    if !matches!(invite.version, 1 | 2 | 3 | 4)
         || !permitted_ip(invite.address.ip())
         || invite.address.port() == 0
         || invite.certificate.is_empty()
@@ -441,7 +560,7 @@ fn encode_invite(invite: &Invite) -> Result<String, String> {
         return Err("Certificado inválido".into());
     }
     let mut bytes = Vec::with_capacity(25 + length as usize);
-    if !matches!(invite.version, 2 | 3) {
+    if !matches!(invite.version, 2 | 3 | 4) {
         return Err("Versión de invitación inválida".into());
     }
     bytes.push(invite.version);
@@ -594,7 +713,7 @@ fn start_host(
             .map_err(|e| format!("No se pudo configurar TLS: {e}"))?;
     let token = Uuid::new_v4();
     let invite = Invite {
-        version: 3,
+        version: 4,
         address,
         certificate,
         token,
@@ -685,6 +804,7 @@ fn start_host(
                 }
             }
         };
+        drop(reply_rx);
         emit(tx, ctx, Event::RequestEnded)?;
         stream
             .sock
@@ -726,7 +846,10 @@ fn start_host(
             emit(tx, ctx, Event::Status("Solicitud rechazada".into()))?;
             continue;
         }
-        if let Err(error) = send_frame(&mut stream, &[u8::from(approval.clipboard)]) {
+        if let Err(error) = send_frame(
+            &mut stream,
+            &[u8::from(approval.clipboard) | (u8::from(approval.mouse) << 1)],
+        ) {
             if error.connection_ended() {
                 return Ok(EndReason::ConnectionEnded);
             }
@@ -744,6 +867,8 @@ fn start_host(
                 clipboard: approval.clipboard,
             },
         )?;
+        emit(tx, ctx, Event::MouseAuthorized(approval.mouse))?;
+        emit(tx, ctx, Event::FeaturesAvailable)?;
         let mut control = Control {
             commands,
             reader: FrameReader::default(),
@@ -751,6 +876,7 @@ fn start_host(
             local_permission: approval.clipboard,
             peer_permission: false,
             viewer: false,
+            extra: Some(extra::Extra::new(false, approval.mouse, monitor)),
         };
         return stream_screen(
             &mut stream,
@@ -809,7 +935,7 @@ fn start_viewer(
     stop: &AtomicBool,
     active_socket: &Mutex<Option<TcpStream>>,
     tx: &mpsc::Sender<Event>,
-    frames: &SyncSender<egui::ColorImage>,
+    frames: &LatestFrame,
     ctx: &egui::Context,
     commands: mpsc::Receiver<Command>,
 ) -> Result<EndReason, String> {
@@ -848,27 +974,33 @@ fn start_viewer(
     )?;
     stream
         .sock
-        .set_read_timeout(Some(Duration::from_secs(65)))
+        .set_read_timeout(Some(Duration::from_millis(200)))
         .map_err(|e| e.to_string())?;
-    let response = match receive_frame(&mut stream, 3) {
-        Ok(response) => response,
+    let response = match receive_until(&mut stream, stop, 3, Duration::from_secs(65)) {
+        Ok(Some(response)) => response,
+        Ok(None) => return Ok(EndReason::Local),
         Err(error) if error.connection_ended() => return Ok(EndReason::ConnectionEnded),
         Err(error) => return Err(error.into()),
     };
     if response != b"yes" {
         return Err("El anfitrión rechazó la conexión".into());
     }
-    let mut control = if version == 3 {
-        let flags = match receive_frame(&mut stream, 1) {
-            Ok(flags) => flags,
+    let mut control = if version >= 3 {
+        let flags = match receive_until(&mut stream, stop, 1, IO_TIMEOUT) {
+            Ok(Some(flags)) => flags,
+            Ok(None) => return Ok(EndReason::Local),
             Err(error) if error.connection_ended() => return Ok(EndReason::ConnectionEnded),
             Err(error) => return Err(error.into()),
         };
-        let authorized = match flags.as_slice() {
-            [0] => false,
-            [1] => true,
+        let flags = match flags.as_slice() {
+            [flags] if *flags <= if version == 3 { 1 } else { 3 } => *flags,
             _ => return Err("Permisos de sesión inválidos".into()),
         };
+        let authorized = flags & 1 != 0;
+        if version >= 4 {
+            emit(tx, ctx, Event::MouseAuthorized(flags & 2 != 0))?;
+            emit(tx, ctx, Event::FeaturesAvailable)?;
+        }
         emit(tx, ctx, Event::ClipboardAuthorized(authorized))?;
         Some(Control {
             commands,
@@ -877,6 +1009,7 @@ fn start_viewer(
             local_permission: false,
             peer_permission: authorized,
             viewer: true,
+            extra: (version >= 4).then(|| extra::Extra::new(true, flags & 2 != 0, 0)),
         })
     } else {
         None
@@ -927,11 +1060,8 @@ fn start_viewer(
             [image.width() as usize, image.height() as usize],
             image.as_raw(),
         );
-        match frames.try_send(frame) {
-            Ok(()) => ctx.request_repaint(),
-            Err(mpsc::TrySendError::Full(_)) => {}
-            Err(mpsc::TrySendError::Disconnected(_)) => break,
-        }
+        frames.put(frame)?;
+        ctx.request_repaint();
     }
     Ok(EndReason::Local)
 }
@@ -939,7 +1069,7 @@ fn start_viewer(
 pub fn viewer(
     encoded: String,
     tx: mpsc::Sender<Event>,
-    frames: SyncSender<egui::ColorImage>,
+    frames: LatestFrame,
     ctx: egui::Context,
 ) -> Handle {
     let stop = Arc::new(AtomicBool::new(false));
@@ -1040,8 +1170,8 @@ mod tests {
             _ => panic!("Se esperaba la invitación"),
         };
         let (viewer_tx, viewer_rx) = mpsc::channel();
-        let (frames_tx, frames_rx) = mpsc::sync_channel(1);
-        let viewer_handle = viewer(invitation, viewer_tx, frames_tx, ctx);
+        let frames_rx = LatestFrame::default();
+        let viewer_handle = viewer(invitation, viewer_tx, frames_rx.clone(), ctx);
         match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             Event::Request { reply, .. } => reply.send(false.into()).unwrap(),
             _ => panic!("Se esperaba una solicitud"),
@@ -1058,7 +1188,7 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(frames_rx.try_recv().is_err());
+        assert!(frames_rx.take().unwrap().is_none());
         viewer_handle.cancel();
         host_handle.cancel();
     }
@@ -1080,8 +1210,7 @@ mod tests {
             .to_vec();
         let modified = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&invite).unwrap());
         let (viewer_tx, viewer_rx) = mpsc::channel();
-        let (frames_tx, _frames_rx) = mpsc::sync_channel(1);
-        let viewer_handle = viewer(modified, viewer_tx, frames_tx, ctx);
+        let viewer_handle = viewer(modified, viewer_tx, LatestFrame::default(), ctx);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match viewer_rx.recv_timeout(Duration::from_millis(100)) {
@@ -1111,7 +1240,7 @@ mod tests {
         mpsc::Receiver<Event>,
         Handle,
         mpsc::Receiver<Event>,
-        mpsc::Receiver<egui::ColorImage>,
+        LatestFrame,
     ) {
         let ctx = egui::Context::default();
         let (host_tx, host_rx) = mpsc::channel();
@@ -1122,13 +1251,14 @@ mod tests {
             _ => panic!("Se esperaba la invitación"),
         };
         let (viewer_tx, viewer_rx) = mpsc::channel();
-        let (frames_tx, frames_rx) = mpsc::sync_channel(1);
-        let viewer_handle = viewer(invitation, viewer_tx, frames_tx, ctx);
+        let frames_rx = LatestFrame::default();
+        let viewer_handle = viewer(invitation, viewer_tx, frames_rx.clone(), ctx);
         match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             Event::Request { reply, .. } => reply
                 .send(Approval {
                     accepted: true,
                     clipboard,
+                    mouse: false,
                 })
                 .unwrap(),
             _ => panic!("Se esperaba una solicitud"),
@@ -1152,6 +1282,73 @@ mod tests {
                 Err(error) => panic!("No terminó la sesión: {error}"),
             }
         }
+    }
+
+    fn wait_for_event(receiver: &mpsc::Receiver<Event>, predicate: impl Fn(&Event) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let event = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("No llegó el evento esperado");
+            if predicate(&event) {
+                return;
+            }
+            if let Event::Finished(result) = event {
+                panic!("La sesión terminó: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn file_requires_approval_and_never_overwrites() {
+        use std::fs;
+
+        let directory = std::env::temp_dir().join(format!("127desk-test-{}", Uuid::new_v4()));
+        fs::create_dir(&directory).unwrap();
+        let source = directory.join("source.bin");
+        let destination = directory.join("destination.bin");
+        let content = vec![42; 100_000];
+        fs::write(&source, &content).unwrap();
+        let (host, host_rx, viewer, viewer_rx, _frames) = connected_test_pair(false);
+
+        viewer.offer_file(source.clone()).unwrap();
+        wait_for_event(
+            &host_rx,
+            |event| matches!(event, Event::FileOffer { name, size } if name == "source.bin" && *size == 100_000),
+        );
+        assert!(!destination.exists());
+        host.file_decision(Some(destination.clone())).unwrap();
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::TransferStatus(status) if status == "Archivo recibido por el anfitrión"),
+        );
+        assert_eq!(fs::read(&destination).unwrap(), content);
+
+        viewer.offer_file(source.clone()).unwrap();
+        wait_for_event(&host_rx, |event| matches!(event, Event::FileOffer { .. }));
+        host.file_decision(Some(destination.clone())).unwrap();
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::TransferStatus(status) if status == "El anfitrión rechazó el archivo"),
+        );
+        wait_for_event(
+            &host_rx,
+            |event| matches!(event, Event::FeatureError(error) if error.contains("sobrescriben")),
+        );
+        assert_eq!(fs::read(&destination).unwrap(), content);
+
+        viewer.offer_file(source.clone()).unwrap();
+        wait_for_event(&host_rx, |event| matches!(event, Event::FileOffer { .. }));
+        host.file_decision(None).unwrap();
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::TransferStatus(status) if status == "El anfitrión rechazó el archivo"),
+        );
+        viewer.cancel();
+        host.cancel();
+        fs::remove_file(source).unwrap();
+        fs::remove_file(destination).unwrap();
+        fs::remove_dir(directory).unwrap();
     }
 
     #[test]
@@ -1241,6 +1438,7 @@ mod tests {
             bytes: Cursor<Vec<u8>>,
             blocked: bool,
         }
+
         impl Read for Fragmented {
             fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
                 self.blocked = !self.blocked;
@@ -1268,6 +1466,26 @@ mod tests {
     }
 
     #[test]
+    fn pending_response_checks_cancellation_between_timeouts() {
+        struct TimedOutReader<'a>(&'a AtomicBool);
+        impl Read for TimedOutReader<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::SeqCst);
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let result = receive_until(
+            &mut TimedOutReader(&stop),
+            &stop,
+            3,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(result.is_none());
+    }
+
+    #[test]
     fn unsolicited_clipboard_data_is_rejected() {
         let (commands_tx, commands) = mpsc::sync_channel(1);
         let (events, received) = mpsc::channel();
@@ -1278,12 +1496,12 @@ mod tests {
             local_permission: false,
             peer_permission: false,
             viewer: false,
+            extra: None,
         };
         let mut bytes = Vec::new();
         send_frame(&mut bytes, b"Cunwanted").unwrap();
         let mut stream = Cursor::new(bytes);
         let ctx = egui::Context::default();
-        assert!(control.tick(&mut stream, &events, &ctx).unwrap().is_none());
         assert!(matches!(
             control.tick(&mut stream, &events, &ctx),
             Err(FrameError::InvalidMessage(_))
@@ -1302,8 +1520,12 @@ mod tests {
             _ => panic!("Se esperaba la invitación"),
         };
         let (viewer_tx, viewer_rx) = mpsc::channel();
-        let (frames_tx, _frames_rx) = mpsc::sync_channel(1);
-        let first_viewer = viewer(invitation.clone(), viewer_tx, frames_tx, ctx.clone());
+        let first_viewer = viewer(
+            invitation.clone(),
+            viewer_tx,
+            LatestFrame::default(),
+            ctx.clone(),
+        );
         let reply = match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             Event::Request { reply, .. } => reply,
             _ => panic!("Se esperaba una solicitud"),
@@ -1320,8 +1542,7 @@ mod tests {
         ));
         assert!(reply.send(true.into()).is_err());
         let (viewer_tx, _viewer_rx) = mpsc::channel();
-        let (frames_tx, _frames_rx) = mpsc::sync_channel(1);
-        let second_viewer = viewer(invitation, viewer_tx, frames_tx, ctx);
+        let second_viewer = viewer(invitation, viewer_tx, LatestFrame::default(), ctx);
         assert!(matches!(
             host_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
             Event::Request { .. }
@@ -1398,6 +1619,22 @@ mod tests {
     }
 
     #[test]
+    fn slow_viewer_displays_the_latest_frame() {
+        let frames = LatestFrame::default();
+        frames
+            .put(egui::ColorImage::filled([1, 1], egui::Color32::RED))
+            .unwrap();
+        frames
+            .put(egui::ColorImage::filled([1, 1], egui::Color32::GREEN))
+            .unwrap();
+        assert_eq!(
+            frames.take().unwrap().unwrap().pixels[0],
+            egui::Color32::GREEN
+        );
+        assert!(frames.take().unwrap().is_none());
+    }
+
+    #[test]
     #[ignore = "requiere una sesión de escritorio activa"]
     fn shares_only_after_approval_over_tls() {
         let monitor = xcap::Monitor::all().unwrap().remove(0).id().unwrap();
@@ -1410,8 +1647,8 @@ mod tests {
             _ => panic!("Se esperaba la invitación"),
         };
         let (viewer_tx, viewer_rx) = mpsc::channel();
-        let (frames_tx, frames_rx) = mpsc::sync_channel(1);
-        let viewer_handle = viewer(invitation, viewer_tx, frames_tx, ctx);
+        let frames_rx = LatestFrame::default();
+        let viewer_handle = viewer(invitation, viewer_tx, frames_rx.clone(), ctx);
         let deadline = Instant::now() + Duration::from_secs(10);
         let reply = loop {
             match viewer_rx.try_recv() {
