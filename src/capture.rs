@@ -1,5 +1,7 @@
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(crate) struct MonitorInfo {
     pub(crate) id: u32,
     pub(crate) name: String,

@@ -85,6 +85,11 @@ impl Extra {
         self.automatic_directory = Some(directory);
     }
 
+    pub(super) fn set_monitor(&mut self, monitor: u32) {
+        self.mouse = None;
+        self.monitor = monitor;
+    }
+
     fn notify(
         tx: &mpsc::Sender<Event>,
         ctx: &egui::Context,

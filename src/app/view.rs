@@ -2,17 +2,48 @@ use eframe::egui::{self, Color32, RichText, Stroke, TextureHandle};
 
 use super::{Desktop, SessionRole};
 
-const BG: Color32 = Color32::from_rgb(18, 20, 25);
-const PANEL: Color32 = Color32::from_rgb(29, 32, 39);
-const BORDER: Color32 = Color32::from_rgb(52, 56, 67);
-const MUTED: Color32 = Color32::from_rgb(163, 170, 183);
-const RED: Color32 = Color32::from_rgb(197, 48, 53);
+const BG: Color32 = Color32::from_rgb(18, 20, 24);
+const PANEL: Color32 = Color32::from_rgb(27, 30, 35);
+const BORDER: Color32 = Color32::from_rgb(53, 57, 64);
+const MUTED: Color32 = Color32::from_rgb(174, 180, 190);
+const RED: Color32 = Color32::from_rgb(178, 57, 61);
+
+pub(super) fn configure_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.visuals = egui::Visuals::dark();
+    style.visuals.panel_fill = BG;
+    style.visuals.window_fill = PANEL;
+    style.visuals.extreme_bg_color = Color32::from_rgb(21, 23, 28);
+    style.visuals.selection.bg_fill = RED;
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    style.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(231, 234, 239);
+    for widget in [
+        &mut style.visuals.widgets.inactive,
+        &mut style.visuals.widgets.hovered,
+        &mut style.visuals.widgets.active,
+        &mut style.visuals.widgets.open,
+    ] {
+        widget.corner_radius = 6.into();
+        widget.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    }
+    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(39, 42, 48);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(39, 42, 48);
+    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(53, 57, 64);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(53, 57, 64);
+    style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(61, 65, 73);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(61, 65, 73);
+    style.visuals.widgets.open.weak_bg_fill = Color32::from_rgb(53, 57, 64);
+    style.visuals.widgets.open.bg_fill = Color32::from_rgb(53, 57, 64);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.interact_size.y = 30.0;
+    ctx.set_style(style);
+}
 
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) -> egui::Response {
     egui::Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(10)
+        .corner_radius(8)
         .inner_margin(20)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -26,7 +57,11 @@ fn constrain_content_width(ui: &mut egui::Ui) {
 }
 
 fn label(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.0).color(MUTED));
+    ui.label(RichText::new(text).size(13.0).color(MUTED));
+}
+
+fn eyebrow(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(11.0).strong().color(MUTED));
 }
 
 fn primary(text: &str) -> egui::Button<'_> {
@@ -48,8 +83,8 @@ fn display_image(ui: &mut egui::Ui, image: &TextureHandle) -> egui::Response {
 impl Desktop {
     fn share_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> egui::Response {
         card(ui, |ui| {
-            ui.set_min_height(260.0);
-            label(ui, "ESTE DISPOSITIVO");
+            ui.set_min_height(310.0);
+            eyebrow(ui, "ESTE DISPOSITIVO");
             ui.add_space(6.0);
             ui.heading("Compartir pantalla");
             ui.add_space(18.0);
@@ -140,13 +175,14 @@ impl Desktop {
                 ui.add_space(18.0);
                 ui.separator();
                 ui.add_space(10.0);
-                label(ui, "INVITACIÓN PRIVADA");
+                eyebrow(ui, "INVITACIÓN PRIVADA");
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.invitation)
                             .password(true)
                             .interactive(false)
+                            .margin(egui::Margin::symmetric(10, 6))
                             .desired_width(200.0),
                     );
                     if ui.button("Copiar").clicked() {
@@ -162,20 +198,25 @@ impl Desktop {
                 ui.add_space(10.0);
                 ui.label(RichText::new("Solicitud de acceso").strong().size(16.0));
                 label(ui, &format!("{peer} solicita ver tu pantalla"));
-                ui.checkbox(
-                    &mut self.request_clipboard,
-                    "Permitir portapapeles de texto",
+                label(
+                    ui,
+                    "El portapapeles de texto se sincronizará automáticamente.",
                 );
                 ui.checkbox(&mut self.request_mouse, "Permitir control del mouse");
                 ui.checkbox(&mut self.request_keyboard, "Permitir teclado remoto");
+                ui.checkbox(
+                    &mut self.request_switch_monitor,
+                    "Permitir cambiar de pantalla",
+                );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.add(primary("Aceptar")).clicked() {
                         if let Err(error) = reply.send(crate::network::Approval {
                             accepted: true,
-                            clipboard: self.request_clipboard,
+                            clipboard: true,
                             mouse: self.request_mouse,
                             keyboard: self.request_keyboard,
+                            switch_monitor: self.request_switch_monitor,
                         }) {
                             self.error =
                                 Some(format!("La solicitud ya no está disponible: {error}"));
@@ -198,13 +239,16 @@ impl Desktop {
             ui.label(RichText::new("Acceso desatendido").strong());
             if self.unattended.is_none() {
                 label(ui, "Una contraseña dará control completo sin aprobación. Guárdala en un lugar seguro.");
+                ui.add_space(6.0);
                 ui.add_enabled_ui(self.connection.is_none() && !self.busy, |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut *self.setup_password)
                             .password(true)
                             .hint_text("Contraseña (mínimo 12 bytes)")
+                            .margin(egui::Margin::symmetric(10, 6))
                             .desired_width(ui.available_width()),
                     );
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Carpeta para archivos").clicked() {
                             if let Some(directory) = rfd::FileDialog::new().pick_folder() {
@@ -253,8 +297,8 @@ impl Desktop {
 
     fn connect_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> egui::Response {
         card(ui, |ui| {
-            ui.set_min_height(260.0);
-            label(ui, "OTRO DISPOSITIVO");
+            ui.set_min_height(310.0);
+            eyebrow(ui, "OTRO DISPOSITIVO");
             ui.add_space(6.0);
             ui.heading("Conectar");
             ui.add_space(18.0);
@@ -265,13 +309,18 @@ impl Desktop {
                 egui::TextEdit::singleline(&mut self.remote_invitation)
                     .password(true)
                     .hint_text("Pega la invitación")
+                    .margin(egui::Margin::symmetric(10, 6))
                     .desired_width(ui.available_width()),
             );
+            ui.add_space(8.0);
+            label(ui, "Contraseña de acceso desatendido (opcional)");
+            ui.add_space(4.0);
             ui.add_enabled(
                 self.connection.is_none(),
                 egui::TextEdit::singleline(&mut *self.remote_password)
                     .password(true)
-                    .hint_text("Contraseña de acceso desatendido (si corresponde)")
+                    .hint_text("Contraseña")
+                    .margin(egui::Margin::symmetric(10, 6))
                     .desired_width(ui.available_width()),
             );
             ui.add_space(12.0);
@@ -287,10 +336,10 @@ impl Desktop {
                 }
             });
 
-            ui.add_space(22.0);
-            ui.separator();
             ui.add_space(12.0);
-            label(ui, "EQUIPOS EN LA RED LOCAL");
+            ui.separator();
+            ui.add_space(8.0);
+            eyebrow(ui, "EQUIPOS EN LA RED LOCAL");
             ui.add_space(6.0);
             if let Some(error) = &self.discovery_error {
                 ui.colored_label(Color32::LIGHT_RED, error);
@@ -331,38 +380,96 @@ impl Desktop {
         if !self.clipboard_authorized {
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            if self.role == Some(SessionRole::Viewer) {
-                let previous = self.clipboard_enabled;
-                if ui
-                    .checkbox(&mut self.clipboard_enabled, "Permitir portapapeles")
-                    .changed()
-                {
-                    let result = self
-                        .connection
-                        .as_ref()
-                        .ok_or_else(|| "No hay una sesión activa".to_owned())
-                        .and_then(|connection| {
-                            connection.set_clipboard_permission(self.clipboard_enabled)
-                        });
-                    if let Err(error) = result {
-                        self.clipboard_enabled = previous;
-                        self.error = Some(error);
-                    } else if !self.clipboard_enabled {
-                        self.clipboard_available = false;
-                    }
-                }
-            }
-            if ui
-                .add_enabled(
-                    self.clipboard_available && self.clipboard_enabled,
-                    egui::Button::new("Enviar portapapeles"),
-                )
-                .clicked()
+        if let Some(error) = &self.clipboard_error {
+            ui.colored_label(Color32::LIGHT_RED, error);
+            return;
+        }
+        label(
+            ui,
+            if self.clipboard_available {
+                "Portapapeles de texto sincronizado automáticamente (máximo 64 KiB)."
+            } else {
+                "Esperando el portapapeles del otro equipo."
+            },
+        );
+    }
+
+    fn monitor_controls(&mut self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.monitor_error {
+            ui.colored_label(Color32::LIGHT_RED, error);
+        }
+        let Some(current) = self.remote_monitor else {
+            if self.monitor_error.is_some()
+                && ui
+                    .add_enabled(
+                        !self.monitor_list_pending,
+                        egui::Button::new("Reintentar pantallas"),
+                    )
+                    .clicked()
             {
-                self.send_clipboard();
+                self.refresh_remote_monitors();
             }
+            return;
+        };
+        let mut selected = current;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Pantalla remota");
+            let name = self
+                .remote_monitors
+                .iter()
+                .position(|monitor| monitor.id == current)
+                .map(|index| format!("{}: {}", index + 1, self.remote_monitors[index].name))
+                .unwrap_or_else(|| "No disponible".into());
+            ui.add_enabled_ui(!self.monitor_pending && !self.monitor_list_pending, |ui| {
+                egui::ComboBox::from_id_salt("remote-monitor")
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        for (index, monitor) in self.remote_monitors.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut selected,
+                                monitor.id,
+                                format!("{}: {}", index + 1, monitor.name),
+                            );
+                        }
+                    });
+                if ui.button("Actualizar pantallas").clicked() {
+                    self.refresh_remote_monitors();
+                }
+            });
         });
+        if selected != current && !self.monitor_pending && !self.monitor_list_pending {
+            self.release_mouse();
+            self.release_keyboard();
+            let result = self
+                .connection
+                .as_ref()
+                .filter(|connection| !connection.stop.load(std::sync::atomic::Ordering::SeqCst))
+                .ok_or_else(|| "No hay una sesión activa".to_owned())
+                .and_then(|connection| connection.select_monitor(selected));
+            match result {
+                Ok(()) => {
+                    self.monitor_pending = true;
+                    self.monitor_error = None;
+                    self.image = None;
+                }
+                Err(error) => self.monitor_error = Some(error),
+            }
+        }
+        if self.monitor_pending {
+            label(ui, "Cambiando de pantalla...");
+        }
+    }
+
+    fn refresh_remote_monitors(&mut self) {
+        let result = self
+            .connection
+            .as_ref()
+            .ok_or_else(|| "No hay una sesión activa".to_owned())
+            .and_then(|connection| connection.list_monitors());
+        match result {
+            Ok(()) => self.monitor_list_pending = true,
+            Err(error) => self.monitor_error = Some(error),
+        }
     }
 
     fn feature_controls(&mut self, ui: &mut egui::Ui) {
@@ -755,12 +862,12 @@ fn pointer_coordinates(rect: egui::Rect, pos: egui::Pos2) -> (u16, u16) {
 }
 
 impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.process_events(ctx);
 
         if self.unattended.is_some() && !self.tray_attempted {
             self.tray_attempted = true;
-            match super::tray::Tray::new(ctx) {
+            match super::tray::Tray::new(ctx, frame) {
                 Ok(tray) => {
                     self.tray = Some(tray);
                 }
@@ -832,19 +939,27 @@ impl eframe::App for Desktop {
             .frame(
                 egui::Frame::new()
                     .fill(PANEL)
-                    .inner_margin(18)
+                    .inner_margin(egui::Margin::symmetric(24, 14))
                     .stroke(Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("◆")
-                            .color(Color32::from_rgb(240, 90, 90))
-                            .size(22.0),
-                    );
-                    ui.heading("127Desk");
+                    egui::Frame::new()
+                        .fill(RED)
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(7, 4))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("127").strong().color(Color32::WHITE));
+                        });
+                    ui.label(RichText::new("127Desk").strong().size(18.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        label(ui, &self.network_status);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&self.network_status).size(13.0).color(MUTED),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&self.network_status);
                     });
                 });
             });
@@ -854,8 +969,21 @@ impl eframe::App for Desktop {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     constrain_content_width(ui);
-                    ui.heading(RichText::new("Escritorio remoto").size(26.0));
-                    ui.add_space(18.0);
+                    ui.heading(
+                        RichText::new(if self.role == Some(SessionRole::Viewer) {
+                            "Sesión remota"
+                        } else {
+                            "Escritorio remoto"
+                        })
+                        .size(24.0),
+                    );
+                    if self.role != Some(SessionRole::Viewer) {
+                        label(
+                            ui,
+                            "Comparte tu pantalla o conéctate a otro equipo de tu red.",
+                        );
+                    }
+                    ui.add_space(10.0);
 
                     if self.role == Some(SessionRole::Viewer) {
                         card(ui, |ui| {
@@ -867,6 +995,7 @@ impl eframe::App for Desktop {
                             });
                             self.clipboard_controls(ui);
                             self.feature_controls(ui);
+                            self.monitor_controls(ui);
                             if let Some(image) = &self.image {
                                 ui.add_space(12.0);
                                 let response = display_image(ui, image);
@@ -883,16 +1012,19 @@ impl eframe::App for Desktop {
                         self.unattended_card(ui, ctx);
                         if self.connection.is_some() {
                             ui.add_space(12.0);
-                            self.clipboard_controls(ui);
-                            self.feature_controls(ui);
-                            if ui.button("Desconectar").clicked() {
-                                self.disconnect();
-                            }
+                            card(ui, |ui| {
+                                ui.label(RichText::new("Sesión actual").strong());
+                                self.clipboard_controls(ui);
+                                self.feature_controls(ui);
+                                if ui.button("Desconectar").clicked() {
+                                    self.disconnect();
+                                }
+                            });
                         }
                         if let Some(image) = &self.image {
                             ui.add_space(16.0);
                             card(ui, |ui| {
-                                label(ui, "VISTA PREVIA");
+                                eyebrow(ui, "VISTA PREVIA");
                                 display_image(ui, image);
                             });
                         }
@@ -986,6 +1118,7 @@ mod tests {
 
     fn card_rects(width: f32, populated: bool) -> [egui::Rect; 2] {
         let ctx = egui::Context::default();
+        configure_theme(&ctx);
         let mut desktop = super::super::tests::desktop_without_monitor_events();
         if populated {
             desktop.monitors.push(crate::capture::MonitorInfo {
@@ -1028,15 +1161,23 @@ mod tests {
             } else {
                 assert!((share.top() - connect.top()).abs() < 1.0);
                 assert!(connect.left() >= share.right());
-                assert!((share.height() - connect.height()).abs() < 1.0);
+                assert!(
+                    (share.height() - connect.height()).abs() < 1.0,
+                    "width {width}: share {share:?}, connect {connect:?}"
+                );
             }
         }
     }
 
     #[test]
     fn long_monitor_names_and_invitations_stay_inside_cards() {
-        let [share, connect] = card_rects(750.0, true);
-        assert!(share.right() <= connect.left());
-        assert!(connect.right() <= 727.0);
+        for width in [500.0, 750.0, 1000.0] {
+            let [share, connect] = card_rects(width, true);
+            assert!(share.right() <= width - 23.0);
+            assert!(connect.right() <= width - 23.0);
+            if width >= 748.0 {
+                assert!(share.right() <= connect.left());
+            }
+        }
     }
 }

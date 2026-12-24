@@ -55,13 +55,17 @@ pub(crate) struct Desktop {
     start_in_tray: bool,
     exit_requested: bool,
     request: Option<(std::net::SocketAddr, Sender<network::Approval>)>,
-    request_clipboard: bool,
     request_mouse: bool,
     request_keyboard: bool,
+    request_switch_monitor: bool,
+    remote_monitors: Vec<MonitorInfo>,
+    remote_monitor: Option<u32>,
+    monitor_pending: bool,
+    monitor_list_pending: bool,
+    monitor_error: Option<String>,
     clipboard_authorized: bool,
-    clipboard_enabled: bool,
     clipboard_available: bool,
-    clipboard: Option<arboard::Clipboard>,
+    clipboard_error: Option<String>,
     features_available: bool,
     mouse_authorized: bool,
     mouse_enabled: bool,
@@ -80,6 +84,7 @@ pub(crate) struct Desktop {
 
 impl Desktop {
     pub(crate) fn new(ctx: &egui::Context) -> Self {
+        view::configure_theme(ctx);
         let (sender, receiver) = mpsc::channel();
         let (network_sender, network_receiver) = mpsc::channel();
         let frames = network::LatestFrame::default();
@@ -141,13 +146,17 @@ impl Desktop {
             start_in_tray: std::env::args_os().any(|arg| arg == "--tray"),
             exit_requested: false,
             request: None,
-            request_clipboard: false,
             request_mouse: false,
             request_keyboard: false,
+            request_switch_monitor: false,
+            remote_monitors: Vec::new(),
+            remote_monitor: None,
+            monitor_pending: false,
+            monitor_list_pending: false,
+            monitor_error: None,
             clipboard_authorized: false,
-            clipboard_enabled: false,
             clipboard_available: false,
-            clipboard: None,
+            clipboard_error: None,
             features_available: false,
             mouse_authorized: false,
             mouse_enabled: false,
@@ -353,8 +362,8 @@ impl Desktop {
             connection.cancel();
             self.request = None;
             self.invitation.clear();
-            self.clipboard_enabled = false;
             self.clipboard_available = false;
+            self.clipboard_error = None;
             self.mouse_enabled = false;
             self.keyboard_enabled = false;
             self.keyboard_active = false;
@@ -366,37 +375,6 @@ impl Desktop {
                     self.discovery_error = Some(error);
                 }
             }
-        }
-    }
-
-    fn clipboard(&mut self) -> Result<&mut arboard::Clipboard, String> {
-        if self.clipboard.is_none() {
-            self.clipboard = Some(
-                arboard::Clipboard::new()
-                    .map_err(|error| format!("No se pudo abrir el portapapeles: {error}"))?,
-            );
-        }
-        self.clipboard
-            .as_mut()
-            .ok_or_else(|| "No se pudo abrir el portapapeles".into())
-    }
-
-    fn send_clipboard(&mut self) {
-        let result = self
-            .clipboard()
-            .and_then(|clipboard| {
-                clipboard
-                    .get_text()
-                    .map_err(|error| format!("No se pudo leer el portapapeles: {error}"))
-            })
-            .and_then(|text| {
-                self.connection
-                    .as_ref()
-                    .ok_or_else(|| "No hay una sesión activa".to_owned())?
-                    .send_clipboard(text)
-            });
-        if let Err(error) = result {
-            self.error = Some(error);
         }
     }
 
@@ -460,9 +438,9 @@ impl Desktop {
                         !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
                     }) {
                         self.request = Some((peer, reply));
-                        self.request_clipboard = false;
                         self.request_mouse = false;
                         self.request_keyboard = false;
+                        self.request_switch_monitor = false;
                         self.network_status = "Solicitud de acceso".into();
                     }
                 }
@@ -483,7 +461,6 @@ impl Desktop {
                             self.invitation.clear();
                         }
                         self.clipboard_authorized = clipboard;
-                        self.clipboard_enabled = clipboard;
                     }
                     if let Some(discovery) = &mut self.discovery {
                         if let Err(error) = discovery.unadvertise() {
@@ -492,28 +469,81 @@ impl Desktop {
                     }
                 }
                 network::Event::ClipboardAuthorized(authorized) => {
-                    self.clipboard_authorized = authorized;
+                    if self.connection.as_ref().is_some_and(|connection| {
+                        !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                    }) {
+                        self.clipboard_authorized = authorized;
+                    }
                 }
                 network::Event::ClipboardAvailable(available) => {
-                    self.clipboard_available = available;
+                    if self.clipboard_authorized
+                        && self.connection.as_ref().is_some_and(|connection| {
+                            !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                        })
+                    {
+                        self.clipboard_available = available;
+                        if available {
+                            self.clipboard_error = None;
+                        }
+                    }
+                }
+                network::Event::ClipboardError(error) => {
+                    if self.clipboard_authorized
+                        && self.connection.as_ref().is_some_and(|connection| {
+                            !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                        })
+                    {
+                        self.clipboard_available = false;
+                        self.clipboard_error = Some(error);
+                    }
                 }
                 network::Event::ClipboardReceived(text) => {
+                    drop(text);
                     if !self.connection.as_ref().is_some_and(|connection| {
                         !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
                     }) {
                         continue;
                     }
-                    if self.clipboard_authorized && self.clipboard_enabled {
-                        if let Err(error) = self.clipboard().and_then(|clipboard| {
-                            clipboard.set_text(text).map_err(|error| {
-                                format!("No se pudo escribir el portapapeles: {error}")
-                            })
-                        }) {
+                    self.clipboard_error =
+                        Some("No se pudo sincronizar el portapapeles recibido".into());
+                }
+                network::Event::RemoteMonitors { monitors, active } => {
+                    if self.role == Some(SessionRole::Viewer)
+                        && self.connection.as_ref().is_some_and(|connection| {
+                            !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                        })
+                    {
+                        self.remote_monitors = monitors;
+                        self.remote_monitor = Some(active);
+                        self.monitor_list_pending = false;
+                        self.monitor_error = None;
+                    }
+                }
+                network::Event::MonitorChanged(id) => {
+                    if self.role == Some(SessionRole::Viewer)
+                        && self.monitor_pending
+                        && self.connection.as_ref().is_some_and(|connection| {
+                            !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                        })
+                    {
+                        self.remote_monitor = Some(id);
+                        self.monitor_pending = false;
+                        self.monitor_error = None;
+                        self.image = None;
+                        if let Err(error) = self.frames.take() {
                             self.error = Some(error);
                         }
-                    } else {
-                        self.error =
-                            Some("Se recibió texto sin permiso para el portapapeles".into());
+                    }
+                }
+                network::Event::MonitorError(error) => {
+                    if self.role == Some(SessionRole::Viewer)
+                        && self.connection.as_ref().is_some_and(|connection| {
+                            !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                        })
+                    {
+                        self.monitor_pending = false;
+                        self.monitor_list_pending = false;
+                        self.monitor_error = Some(error);
                     }
                 }
                 network::Event::FeaturesAvailable => {
@@ -554,17 +584,8 @@ impl Desktop {
                     if self.role == Some(SessionRole::Viewer) {
                         if let Some(connection) = &self.connection {
                             if !connection.stop.load(std::sync::atomic::Ordering::SeqCst) {
-                                match connection.set_clipboard_permission(true) {
-                                    Ok(()) => {
-                                        self.clipboard_enabled = true;
-                                        self.mouse_enabled = true;
-                                        self.keyboard_enabled = true;
-                                    }
-                                    Err(error) => {
-                                        self.error = Some(error);
-                                        self.disconnect();
-                                    }
-                                }
+                                self.mouse_enabled = true;
+                                self.keyboard_enabled = true;
                             }
                         }
                     }
@@ -578,8 +599,8 @@ impl Desktop {
                         continue;
                     }
                     self.clipboard_authorized = false;
-                    self.clipboard_enabled = false;
                     self.clipboard_available = false;
+                    self.clipboard_error = None;
                     self.mouse_authorized = false;
                     self.keyboard_authorized = false;
                     self.features_available = false;
@@ -615,12 +636,17 @@ impl Desktop {
                     self.role = None;
                     self.invitation.clear();
                     self.request = None;
-                    self.request_clipboard = false;
                     self.request_mouse = false;
                     self.request_keyboard = false;
+                    self.request_switch_monitor = false;
+                    self.remote_monitors.clear();
+                    self.remote_monitor = None;
+                    self.monitor_pending = false;
+                    self.monitor_list_pending = false;
+                    self.monitor_error = None;
                     self.clipboard_authorized = false;
-                    self.clipboard_enabled = false;
                     self.clipboard_available = false;
+                    self.clipboard_error = None;
                     self.features_available = false;
                     self.mouse_authorized = false;
                     self.mouse_enabled = false;
@@ -663,14 +689,14 @@ impl Desktop {
             }
         }
         match self.frames.take() {
-            Ok(Some(frame)) => {
+            Ok(Some(frame)) if !self.monitor_pending => {
                 if let Some(texture) = &mut self.image {
                     texture.set(frame, Default::default());
                 } else {
                     self.image = Some(ctx.load_texture("pantalla", frame, Default::default()));
                 }
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(error) => self.error = Some(error),
         }
         if let Some(discovery) = &mut self.discovery {
@@ -729,13 +755,17 @@ mod tests {
             start_in_tray: false,
             exit_requested: false,
             request: None,
-            request_clipboard: false,
             request_mouse: false,
             request_keyboard: false,
+            request_switch_monitor: false,
+            remote_monitors: Vec::new(),
+            remote_monitor: None,
+            monitor_pending: false,
+            monitor_list_pending: false,
+            monitor_error: None,
             clipboard_authorized: false,
-            clipboard_enabled: false,
             clipboard_available: false,
-            clipboard: None,
+            clipboard_error: None,
             features_available: false,
             mouse_authorized: false,
             mouse_enabled: false,
@@ -798,6 +828,48 @@ mod tests {
     }
 
     #[test]
+    fn monitor_switch_discards_stale_frames_until_confirmation() {
+        let ctx = egui::Context::default();
+        let mut desktop = desktop_without_monitor_events();
+        desktop.role = Some(SessionRole::Viewer);
+        let (unused_tx, _unused_rx) = mpsc::channel();
+        desktop.connection = Some(network::host(
+            Ipv4Addr::LOCALHOST,
+            0,
+            unused_tx,
+            ctx.clone(),
+        ));
+        desktop.remote_monitor = Some(0);
+        desktop.monitor_pending = true;
+        desktop
+            .frames
+            .put(egui::ColorImage::filled([1, 1], Color32::RED))
+            .unwrap();
+        desktop.process_events(&ctx);
+        assert!(desktop.image.is_none());
+
+        desktop
+            .frames
+            .put(egui::ColorImage::filled([1, 1], Color32::RED))
+            .unwrap();
+        desktop
+            .network_sender
+            .send(network::Event::MonitorChanged(1))
+            .unwrap();
+        desktop.process_events(&ctx);
+        assert_eq!(desktop.remote_monitor, Some(1));
+        assert!(!desktop.monitor_pending);
+        assert!(desktop.image.is_none());
+
+        desktop
+            .frames
+            .put(egui::ColorImage::filled([2, 2], Color32::BLUE))
+            .unwrap();
+        desktop.process_events(&ctx);
+        assert_eq!(desktop.image.as_ref().unwrap().size(), [2, 2]);
+    }
+
+    #[test]
     fn unattended_session_enables_viewer_controls_only_while_connected() {
         let ctx = egui::Context::default();
         let mut desktop = desktop_without_monitor_events();
@@ -814,7 +886,6 @@ mod tests {
             .send(network::Event::UnattendedSession)
             .unwrap();
         desktop.process_events(&ctx);
-        assert!(desktop.clipboard_enabled);
         assert!(desktop.mouse_enabled);
         assert!(desktop.keyboard_enabled);
 
@@ -824,7 +895,6 @@ mod tests {
             .send(network::Event::UnattendedSession)
             .unwrap();
         desktop.process_events(&ctx);
-        assert!(!desktop.clipboard_enabled);
         assert!(!desktop.mouse_enabled);
         assert!(!desktop.keyboard_enabled);
     }
@@ -925,14 +995,13 @@ mod tests {
             ctx.clone(),
         ));
         desktop.clipboard_authorized = true;
-        desktop.clipboard_enabled = true;
         desktop.disconnect();
         desktop
             .network_sender
             .send(network::Event::ClipboardReceived("ignored".into()))
             .unwrap();
         desktop.process_events(&ctx);
-        assert!(desktop.clipboard.is_none());
-        assert!(!desktop.clipboard_enabled);
+        assert!(desktop.error.is_none());
+        assert!(desktop.clipboard_error.is_none());
     }
 }

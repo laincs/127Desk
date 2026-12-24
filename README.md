@@ -4,7 +4,7 @@ A native, Rust-based screen sharing application for local networks and
 Tailscale. 127Desk is intended for Windows, Linux, and Raspberry Pi, with direct
 connections and no 127Desk cloud service or relay.
 
-> **Early development:** Screen viewing, mouse control, manual text clipboard
+> **Early development:** Screen viewing, mouse control, automatic text clipboard
 > sharing, file transfer, experimental keyboard control, and unattended access
 > are implemented. Testing is limited; the application is not ready for
 > production or exposed Internet use.
@@ -12,10 +12,11 @@ connections and no 127Desk cloud service or relay.
 ## Features
 
 - Share a selected screen after approving a connection request.
+- Switch the remote screen during a session when the host permits it.
 - Connect directly over IPv4 loopback, a private LAN, or Tailscale.
 - Discover available hosts on a LAN using mDNS.
 - Use private invitations and TLS for each session.
-- Send clipboard text manually after both devices grant permission.
+- Automatically synchronize clipboard text during a connected session.
 - Control the host's mouse after the host grants permission.
 - Use experimental remote keyboard control with host permission.
 - Send a file from the viewer to the host.
@@ -33,6 +34,10 @@ frame. Actual frame rate and latency depend on the devices and network.
 ## Getting started
 
 Install Rust and the system build tools, then run:
+
+```sh
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+```
 
 ```sh
 cargo run --locked
@@ -55,12 +60,25 @@ The interface is currently in Spanish.
 4. Approve the request on the host. Select **Desconectar** (Disconnect) to end
    the session.
 
-For clipboard sharing, the host must enable **Permitir portapapeles de texto**
-when approving the request. The viewer must then enable **Permitir
-portapapeles**. Either device can use **Enviar portapapeles** to send up to
-64 KiB of text; sharing is not automatic. The viewer can revoke permission at
-any time. New invitations require an updated viewer; older invitations remain
-usable for screen viewing only.
+To change the remote screen during an attended session, the host selects
+**Permitir cambiar de pantalla** when approving the connection. The viewer can
+then select a screen or refresh the list while connected. Unattended sessions
+allow switching without an additional prompt. A disconnected or inaccessible
+screen is reported without replacing the current screen.
+
+Both devices need the updated application and a new invitation for screen
+switching. Existing unattended invitations still connect, but do not expose
+the screen selector; copy the newly displayed persistent invitation to use it.
+Switching affects only the current session, not the unattended default screen.
+
+During a connected session, clipboard text changes on either device are
+automatically shared with the other without a separate permission prompt, up
+to 64 KiB. Existing clipboard contents are left unchanged when the session
+starts. Copying the same text already present on a device does not count as a
+change. This includes sensitive text, so only connect to devices you trust.
+Both devices need an updated application for automatic synchronization; older
+peers may require their original clipboard permission controls. Invitations
+from older versions may support screen viewing only.
 
 To control the mouse, the host selects **Permitir control del mouse** when
 approving the request, and the viewer enables **Controlar mouse**. The host can
@@ -148,6 +166,9 @@ Tests requiring an active graphical desktop can be run separately:
 ```sh
 cargo test --locked -- --ignored
 ```
+
+The Linux clipboard test modifies the clipboard and should only be run in an
+isolated X11 session, such as Xvfb.
 
 The source is organized into [`src/app`](src/app) (interface and state),
 [`src/capture.rs`](src/capture.rs) (screen capture),

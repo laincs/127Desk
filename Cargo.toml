@@ -29,6 +29,7 @@ zeroize = "1"
 zbus = "5"
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows-dpapi = "0.2"
 windows-registry = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }

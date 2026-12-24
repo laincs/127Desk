@@ -758,6 +758,7 @@ dependencies = [
  "if-addrs 0.13.4",
  "image",
  "mdns-sd",
+ "raw-window-handle",
  "rcgen",
  "rfd",
  "rustls",

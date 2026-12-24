@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
@@ -17,8 +19,19 @@ pub(super) struct Tray {
 static ACTIONS: OnceLock<Mutex<mpsc::Receiver<Action>>> = OnceLock::new();
 
 impl Tray {
-    pub(super) fn new(ctx: &eframe::egui::Context) -> Result<Self, String> {
+    pub(super) fn new(ctx: &eframe::egui::Context, frame: &eframe::Frame) -> Result<Self, String> {
         Self::ensure_available()?;
+        #[cfg(windows)]
+        let window = match frame
+            .window_handle()
+            .map_err(|error| format!("No se pudo obtener la ventana: {error}"))?
+            .as_raw()
+        {
+            RawWindowHandle::Win32(handle) => handle.hwnd.get(),
+            _ => return Err("No se pudo obtener la ventana de Windows".into()),
+        };
+        #[cfg(not(windows))]
+        let _ = frame;
         let show = MenuItem::with_id("127desk-show", "Abrir 127Desk", true, None);
         let disable = MenuItem::with_id(
             "127desk-disable",
@@ -61,9 +74,13 @@ impl Tray {
                     _ => None,
                 };
                 if let Some(action) = action {
-                    if menu_sender.send(action).is_ok() {
-                        menu_ctx.request_repaint();
-                    }
+                    dispatch(
+                        &menu_sender,
+                        &menu_ctx,
+                        action,
+                        #[cfg(windows)]
+                        window,
+                    );
                 }
             })));
             let tray_ctx = ctx.clone();
@@ -78,9 +95,14 @@ impl Tray {
                         button: MouseButton::Left,
                         ..
                     }
-                ) && sender.send(Action::Show).is_ok()
-                {
-                    tray_ctx.request_repaint();
+                ) {
+                    dispatch(
+                        &sender,
+                        &tray_ctx,
+                        Action::Show,
+                        #[cfg(windows)]
+                        window,
+                    );
                 }
             }));
             Mutex::new(receiver)
@@ -129,6 +151,78 @@ impl Tray {
                 return Err("El escritorio no tiene una bandeja del sistema disponible".into());
             }
         }
+
         Ok(())
+    }
+}
+
+fn dispatch(
+    sender: &mpsc::Sender<Action>,
+    ctx: &eframe::egui::Context,
+    action: Action,
+    #[cfg(windows)] window: isize,
+) {
+    if sender.send(action).is_ok() {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_SHOWNOACTIVATE};
+
+            // A hidden window may not receive the redraw needed to process the action.
+            if unsafe { ShowWindowAsync(window as _, SW_SHOWNOACTIVATE) } == 0 {
+                eprintln!("No se pudo restaurar la ventana desde la bandeja");
+            }
+        }
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::{ptr, time::Duration};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindowVisible, PeekMessageW,
+        ShowWindow, MSG, PM_REMOVE, SW_HIDE, WS_POPUP,
+    };
+
+    #[test]
+    #[ignore = "requiere una sesión de escritorio de Windows"]
+    fn tray_actions_restore_hidden_window_without_an_egui_update() {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                WS_POPUP,
+                -32000,
+                -32000,
+                10,
+                10,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        };
+        assert!(!window.is_null(), "No se pudo crear la ventana de prueba");
+        let (sender, receiver) = mpsc::channel();
+        let ctx = eframe::egui::Context::default();
+        for action in [Action::Show, Action::Disable, Action::Quit] {
+            unsafe { ShowWindow(window, SW_HIDE) };
+            assert_eq!(unsafe { IsWindowVisible(window) }, 0);
+            dispatch(&sender, &ctx, action, window as isize);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while unsafe { IsWindowVisible(window) } == 0 && std::time::Instant::now() < deadline {
+                let mut message = MSG::default();
+                while unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    unsafe { DispatchMessageW(&message) };
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_ne!(unsafe { IsWindowVisible(window) }, 0);
+            assert!(receiver.try_recv().is_ok());
+        }
+        assert_ne!(unsafe { DestroyWindow(window) }, 0);
     }
 }

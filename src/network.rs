@@ -3,7 +3,7 @@ use std::{
     io::{self, Cursor, Read, Write},
     net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, SyncSender},
         Arc, Condvar, Mutex,
     },
@@ -23,8 +23,9 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::unattended;
+use crate::{capture, unattended};
 
+mod clipboard;
 mod extra;
 
 const MAX_INVITE: usize = 8192;
@@ -89,7 +90,14 @@ pub enum Event {
     },
     ClipboardAuthorized(bool),
     ClipboardAvailable(bool),
+    ClipboardError(String),
     ClipboardReceived(String),
+    RemoteMonitors {
+        monitors: Vec<capture::MonitorInfo>,
+        active: u32,
+    },
+    MonitorChanged(u32),
+    MonitorError(String),
     MouseAuthorized(bool),
     MouseRevoked,
     KeyboardAuthorized(bool),
@@ -112,11 +120,16 @@ pub struct Approval {
     pub clipboard: bool,
     pub mouse: bool,
     pub keyboard: bool,
+    pub switch_monitor: bool,
 }
 
 enum Command {
+    #[cfg(test)]
     ClipboardPermission(bool),
+    #[cfg(test)]
     Clipboard(String),
+    ListMonitors,
+    SelectMonitor(u32),
     Extra(extra::Command),
 }
 
@@ -127,6 +140,7 @@ impl From<bool> for Approval {
             clipboard: false,
             mouse: false,
             keyboard: false,
+            switch_monitor: false,
         }
     }
 }
@@ -213,12 +227,26 @@ impl Drop for Handle {
 }
 
 impl Handle {
+    pub fn list_monitors(&self) -> Result<(), String> {
+        self.commands
+            .try_send(Command::ListMonitors)
+            .map_err(|error| format!("No se pudieron solicitar las pantallas: {error}"))
+    }
+
+    pub fn select_monitor(&self, monitor: u32) -> Result<(), String> {
+        self.commands
+            .try_send(Command::SelectMonitor(monitor))
+            .map_err(|error| format!("No se pudo cambiar de pantalla: {error}"))
+    }
+
+    #[cfg(test)]
     pub fn set_clipboard_permission(&self, enabled: bool) -> Result<(), String> {
         self.commands
             .try_send(Command::ClipboardPermission(enabled))
             .map_err(|error| format!("No se pudo actualizar el permiso: {error}"))
     }
 
+    #[cfg(test)]
     pub fn send_clipboard(&self, text: String) -> Result<(), String> {
         if text.len() > MAX_CLIPBOARD {
             return Err("El texto del portapapeles supera los 64 KiB".into());
@@ -283,8 +311,8 @@ impl Handle {
 
     pub fn cancel(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Ok(guard) = self.socket.lock() {
-            if let Some(socket) = guard.as_ref() {
+        if let Ok(mut guard) = self.socket.lock() {
+            if let Some(socket) = guard.take() {
                 let _ = socket.shutdown(Shutdown::Both);
             }
         }
@@ -447,6 +475,51 @@ fn receive_until<R: Read>(
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct MonitorList {
+    monitors: Vec<capture::MonitorInfo>,
+    active: u32,
+}
+
+impl MonitorList {
+    fn validate(&self) -> Result<(), String> {
+        if self.monitors.is_empty() || self.monitors.len() > 64 {
+            return Err("Lista de pantallas inválida".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        if self.monitors.iter().any(|monitor| {
+            monitor.name.is_empty()
+                || monitor.name.len() > 256
+                || monitor.name.chars().any(char::is_control)
+                || !ids.insert(monitor.id)
+        }) || !ids.contains(&self.active)
+        {
+            return Err("Lista de pantallas inválida".into());
+        }
+        Ok(())
+    }
+}
+
+enum MonitorSession {
+    Host {
+        active: u32,
+        pending: Option<u32>,
+        allowed: bool,
+        enumerate: fn() -> Result<Vec<capture::MonitorInfo>, String>,
+    },
+    Viewer {
+        pending: Option<u32>,
+        listing: bool,
+    },
+}
+
+fn monitor_error<S: Write>(stream: &mut S, error: &str) -> Result<(), FrameError> {
+    let message: String = error.chars().take(200).collect();
+    let mut packet = vec![b'N'];
+    packet.extend_from_slice(message.as_bytes());
+    send_frame(stream, &packet)
+}
+
 struct Control {
     commands: mpsc::Receiver<Command>,
     reader: FrameReader,
@@ -455,6 +528,9 @@ struct Control {
     peer_permission: bool,
     viewer: bool,
     extra: Option<extra::Extra>,
+    clipboard_factory: Option<clipboard::Factory>,
+    clipboard_sync: Option<clipboard::ClipboardSync>,
+    monitors: Option<MonitorSession>,
 }
 
 impl Control {
@@ -464,8 +540,39 @@ impl Control {
         tx: &mpsc::Sender<Event>,
         ctx: &egui::Context,
     ) -> Result<Option<Vec<u8>>, FrameError> {
+        if self.authorized && self.local_permission && self.peer_permission {
+            if self.clipboard_sync.is_none() {
+                if let Some(factory) = &self.clipboard_factory {
+                    self.clipboard_sync = Some(clipboard::ClipboardSync::start(
+                        factory.clone(),
+                        tx.clone(),
+                        ctx.clone(),
+                    ));
+                }
+            }
+            if let Some(sync) = &self.clipboard_sync {
+                match sync.outgoing() {
+                    Ok(Some(text)) => {
+                        let mut packet = Vec::with_capacity(text.len() + 1);
+                        packet.push(b'C');
+                        packet.extend_from_slice(text.as_bytes());
+                        send_frame(stream, &packet)?;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.clipboard_factory = None;
+                        self.clipboard_sync = None;
+                        emit(tx, ctx, Event::ClipboardError(error))
+                            .map_err(|_| FrameError::InvalidMessage("La ventana se cerró"))?;
+                    }
+                }
+            }
+        } else {
+            self.clipboard_sync = None;
+        }
         while let Ok(command) = self.commands.try_recv() {
             match command {
+                #[cfg(test)]
                 Command::ClipboardPermission(enabled) => {
                     if !self.viewer || (enabled && !self.authorized) {
                         emit(
@@ -485,6 +592,7 @@ impl Control {
                     )
                     .map_err(|_| FrameError::InvalidMessage("La ventana se cerró"))?;
                 }
+                #[cfg(test)]
                 Command::Clipboard(text) => {
                     if !self.authorized || !self.local_permission || !self.peer_permission {
                         emit(
@@ -501,6 +609,50 @@ impl Control {
                     packet.push(b'C');
                     packet.extend_from_slice(text.as_bytes());
                     send_frame(stream, &packet)?;
+                }
+                Command::ListMonitors => {
+                    if let Some(MonitorSession::Viewer {
+                        pending: None,
+                        listing: false,
+                    }) = &self.monitors
+                    {
+                        send_frame(stream, b"L")?;
+                        self.monitors = Some(MonitorSession::Viewer {
+                            pending: None,
+                            listing: true,
+                        });
+                    } else {
+                        emit(
+                            tx,
+                            ctx,
+                            Event::MonitorError(
+                                "No se pueden actualizar las pantallas ahora".into(),
+                            ),
+                        )
+                        .map_err(|_| FrameError::InvalidMessage("La ventana se cerró"))?;
+                    }
+                }
+                Command::SelectMonitor(id) => {
+                    if let Some(MonitorSession::Viewer {
+                        pending: None,
+                        listing: false,
+                    }) = &self.monitors
+                    {
+                        let mut packet = vec![b'Q'];
+                        packet.extend_from_slice(&id.to_be_bytes());
+                        send_frame(stream, &packet)?;
+                        self.monitors = Some(MonitorSession::Viewer {
+                            pending: Some(id),
+                            listing: false,
+                        });
+                    } else {
+                        emit(
+                            tx,
+                            ctx,
+                            Event::MonitorError("No se puede cambiar de pantalla ahora".into()),
+                        )
+                        .map_err(|_| FrameError::InvalidMessage("La ventana se cerró"))?;
+                    }
                 }
                 Command::Extra(command) => {
                     if let Some(extra) = &mut self.extra {
@@ -524,6 +676,126 @@ impl Control {
         let Some(packet) = self.reader.poll(stream)? else {
             return Ok(None);
         };
+        match (packet.as_slice(), &mut self.monitors) {
+            (
+                [b'L'],
+                Some(MonitorSession::Host {
+                    active,
+                    allowed,
+                    enumerate,
+                    ..
+                }),
+            ) => {
+                if !*allowed {
+                    monitor_error(stream, "El anfitrión no permitió cambiar de pantalla")?;
+                } else {
+                    let result = enumerate().and_then(|monitors| {
+                        let list = MonitorList {
+                            monitors,
+                            active: *active,
+                        };
+                        list.validate()?;
+                        serde_json::to_vec(&list).map_err(|error| error.to_string())
+                    });
+                    match result {
+                        Ok(data) => {
+                            let mut response = vec![b'J'];
+                            response.extend_from_slice(&data);
+                            send_frame(stream, &response)?;
+                        }
+                        Err(error) => monitor_error(stream, &error)?,
+                    }
+                }
+                return Ok(None);
+            }
+            (
+                [b'Q', a, b, c, d],
+                Some(MonitorSession::Host {
+                    active,
+                    pending,
+                    allowed,
+                    enumerate,
+                }),
+            ) => {
+                let id = u32::from_be_bytes([*a, *b, *c, *d]);
+                let result = if !*allowed {
+                    Err("El anfitrión no permitió cambiar de pantalla".to_owned())
+                } else if pending.is_some() {
+                    Err("Ya hay un cambio de pantalla en curso".to_owned())
+                } else {
+                    enumerate().and_then(|monitors| {
+                        let list = MonitorList {
+                            monitors,
+                            active: *active,
+                        };
+                        list.validate()?;
+                        if list.monitors.iter().any(|monitor| monitor.id == id) {
+                            Ok(())
+                        } else {
+                            Err("La pantalla seleccionada ya no está disponible".to_owned())
+                        }
+                    })
+                };
+                match result {
+                    Ok(()) if id == *active => {
+                        let mut response = vec![b'K'];
+                        response.extend_from_slice(&id.to_be_bytes());
+                        send_frame(stream, &response)?;
+                    }
+                    Ok(()) => *pending = Some(id),
+                    Err(error) => monitor_error(stream, &error)?,
+                }
+                return Ok(None);
+            }
+            ([b'J', data @ ..], Some(MonitorSession::Viewer { listing, .. }))
+                if data.len() <= 64 * 1024 =>
+            {
+                if !*listing {
+                    return Err(FrameError::InvalidMessage("Lista de pantallas inesperada"));
+                }
+                let list: MonitorList = serde_json::from_slice(data)
+                    .map_err(|_| FrameError::InvalidMessage("Lista de pantallas inválida"))?;
+                list.validate()
+                    .map_err(|_| FrameError::InvalidMessage("Lista de pantallas inválida"))?;
+                *listing = false;
+                emit(
+                    tx,
+                    ctx,
+                    Event::RemoteMonitors {
+                        monitors: list.monitors,
+                        active: list.active,
+                    },
+                )
+                .map_err(|_| FrameError::InvalidMessage("La ventana se cerró"))?;
+                return Ok(None);
+            }
+            ([b'K', a, b, c, d], Some(MonitorSession::Viewer { pending, .. })) => {
+                let id = u32::from_be_bytes([*a, *b, *c, *d]);
+                if pending.take() != Some(id) {
+                    return Err(FrameError::InvalidMessage(
+                        "Confirmación de pantalla inesperada",
+                    ));
+                }
+                emit(tx, ctx, Event::MonitorChanged(id))
+                    .map_err(|_| FrameError::InvalidMessage("La ventana se cerró"))?;
+                return Ok(None);
+            }
+            ([b'N', data @ ..], Some(MonitorSession::Viewer { pending, listing }))
+                if data.len() <= 800 =>
+            {
+                let message = std::str::from_utf8(data)
+                    .map_err(|_| FrameError::InvalidMessage("Error de pantalla inválido"))?;
+                if *listing {
+                    *listing = false;
+                } else if pending.take().is_none() {
+                    return Err(FrameError::InvalidMessage("Error de pantalla inesperado"));
+                }
+                emit(tx, ctx, Event::MonitorError(message.to_owned()))
+                    .map_err(|_| FrameError::InvalidMessage("La ventana se cerró"))?;
+                return Ok(None);
+            }
+            _ => {}
+        }
         if let Some(extra) = &mut self.extra {
             if extra.packet(stream, &packet, tx, ctx)? {
                 return Ok(None);
@@ -548,11 +820,29 @@ impl Control {
             {
                 let text = std::str::from_utf8(text)
                     .map_err(|_| FrameError::InvalidMessage("Texto de portapapeles inválido"))?;
-                emit(tx, ctx, Event::ClipboardReceived(text.to_owned()))
-                    .map_err(|_| FrameError::InvalidMessage("La ventana se cerró"))?;
+                if let Some(sync) = &self.clipboard_sync {
+                    sync.receive(text.to_owned()).map_err(|_| {
+                        FrameError::InvalidMessage("Error interno del portapapeles")
+                    })?;
+                } else {
+                    emit(tx, ctx, Event::ClipboardReceived(text.to_owned()))
+                        .map_err(|_| FrameError::InvalidMessage("La ventana se cerró"))?;
+                }
                 Ok(None)
             }
-            Some((b'V', image)) if self.viewer && !image.is_empty() => Ok(Some(image.to_vec())),
+            Some((b'V', image)) if self.viewer && !image.is_empty() => {
+                if matches!(
+                    self.monitors,
+                    Some(MonitorSession::Viewer {
+                        pending: Some(_),
+                        ..
+                    })
+                ) {
+                    Ok(None)
+                } else {
+                    Ok(Some(image.to_vec()))
+                }
+            }
             _ => Err(FrameError::InvalidMessage(
                 "Mensaje de sesión no autorizado o inválido",
             )),
@@ -578,7 +868,7 @@ fn parse_invite(encoded: &str) -> Result<Invite, String> {
         let data = URL_SAFE_NO_PAD
             .decode(compact)
             .map_err(|_| "Invitación inválida")?;
-        if data.len() < 25 || !matches!(data[0], 2 | 3 | 4 | 5 | 6) {
+        if data.len() < 25 || !matches!(data[0], 2..=8) {
             return Err("Invitación inválida".into());
         }
         let ip = Ipv4Addr::new(data[1], data[2], data[3], data[4]);
@@ -600,7 +890,7 @@ fn parse_invite(encoded: &str) -> Result<Invite, String> {
             .map_err(|_| "Invitación inválida")?;
         serde_json::from_slice(&decoded).map_err(|_| "Invitación inválida")?
     };
-    if !matches!(invite.version, 1 | 2 | 3 | 4 | 5 | 6)
+    if !matches!(invite.version, 1..=8)
         || !permitted_ip(invite.address.ip())
         || invite.address.port() == 0
         || invite.certificate.is_empty()
@@ -625,7 +915,7 @@ fn encode_invite(invite: &Invite) -> Result<String, String> {
         return Err("Certificado inválido".into());
     }
     let mut bytes = Vec::with_capacity(25 + length as usize);
-    if !matches!(invite.version, 2 | 3 | 4 | 5 | 6) {
+    if !matches!(invite.version, 2..=8) {
         return Err("Versión de invitación inválida".into());
     }
     bytes.push(invite.version);
@@ -671,19 +961,21 @@ fn stream_screen<W: Read + Write>(
 ) -> Result<EndReason, String> {
     let latest = (Mutex::new(None), Condvar::new());
     let capture_stop = AtomicBool::new(false);
+    let target_monitor = AtomicU32::new(monitor);
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             while !stop.load(Ordering::SeqCst) && !capture_stop.load(Ordering::SeqCst) {
                 let started = Instant::now();
-                let frame = capture(monitor);
-                let failed = frame.is_err();
+                let id = target_monitor.load(Ordering::SeqCst);
+                let frame = capture(id);
                 match latest.0.lock() {
-                    Ok(mut slot) => *slot = Some(frame),
+                    Ok(mut slot) => {
+                        if target_monitor.load(Ordering::SeqCst) == id {
+                            *slot = Some((id, frame));
+                            latest.1.notify_one();
+                        }
+                    }
                     Err(_) => return,
-                }
-                latest.1.notify_one();
-                if failed {
-                    return;
                 }
                 thread::sleep(CAPTURE_INTERVAL.saturating_sub(started.elapsed()));
             }
@@ -700,6 +992,21 @@ fn stream_screen<W: Read + Write>(
                     Err(error) => break Err(error.into()),
                 }
             }
+            if let Some((control, _, _)) = &mut control {
+                if let Some(MonitorSession::Host {
+                    pending: Some(id), ..
+                }) = &control.monitors
+                {
+                    if target_monitor.load(Ordering::SeqCst) != *id {
+                        let mut slot = match latest.0.lock() {
+                            Ok(slot) => slot,
+                            Err(_) => break Err("Error interno de captura de pantalla".into()),
+                        };
+                        target_monitor.store(*id, Ordering::SeqCst);
+                        *slot = None;
+                    }
+                }
+            }
             let frame = match latest.0.lock() {
                 Ok(slot) => match latest
                     .1
@@ -713,7 +1020,55 @@ fn stream_screen<W: Read + Write>(
             if frame.is_none() && worker.is_finished() {
                 break Err("El capturador de pantalla terminó inesperadamente".into());
             }
-            if let Some(frame) = frame {
+            if let Some((id, frame)) = frame {
+                if target_monitor.load(Ordering::SeqCst) != id {
+                    continue;
+                }
+                if let Some((control, _, _)) = &mut control {
+                    if let Some(MonitorSession::Host {
+                        active, pending, ..
+                    }) = &mut control.monitors
+                    {
+                        if *pending == Some(id) {
+                            match &frame {
+                                Ok(_) => {
+                                    if let Some(extra) = &mut control.extra {
+                                        extra.set_monitor(id);
+                                    }
+                                    *active = id;
+                                    *pending = None;
+                                    let mut response = vec![b'K'];
+                                    response.extend_from_slice(&id.to_be_bytes());
+                                    if let Err(error) = send_frame(stream, &response) {
+                                        if error.connection_ended() {
+                                            break Ok(EndReason::ConnectionEnded);
+                                        }
+                                        break Err(error.into());
+                                    }
+                                }
+                                Err(error) => {
+                                    let mut slot = match latest.0.lock() {
+                                        Ok(slot) => slot,
+                                        Err(_) => {
+                                            break Err("Error interno de captura de pantalla".into())
+                                        }
+                                    };
+                                    target_monitor.store(*active, Ordering::SeqCst);
+                                    *slot = None;
+                                    drop(slot);
+                                    *pending = None;
+                                    if let Err(error) = monitor_error(stream, error) {
+                                        if error.connection_ended() {
+                                            break Ok(EndReason::ConnectionEnded);
+                                        }
+                                        break Err(error.into());
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
                 match frame {
                     Ok(frame) => match send_frame(
                         stream,
@@ -752,7 +1107,9 @@ fn start_host(
     tx: &mpsc::Sender<Event>,
     ctx: &egui::Context,
     capture: fn(u32) -> Result<Vec<u8>, String>,
+    enumerate: fn() -> Result<Vec<capture::MonitorInfo>, String>,
     commands: mpsc::Receiver<Command>,
+    clipboard_factory: Option<clipboard::Factory>,
 ) -> Result<EndReason, String> {
     if !permitted_ip(ip.into()) {
         return Err("La dirección seleccionada no es local, LAN o Tailscale".into());
@@ -778,7 +1135,7 @@ fn start_host(
             .map_err(|e| format!("No se pudo configurar TLS: {e}"))?;
     let token = Uuid::new_v4();
     let invite = Invite {
-        version: 5,
+        version: 7,
         address,
         certificate,
         token,
@@ -950,6 +1307,14 @@ fn start_host(
                 approval.keyboard,
                 monitor,
             )),
+            clipboard_factory,
+            clipboard_sync: None,
+            monitors: Some(MonitorSession::Host {
+                active: monitor,
+                pending: None,
+                allowed: approval.switch_monitor,
+                enumerate,
+            }),
         };
         return stream_screen(
             &mut stream,
@@ -970,7 +1335,9 @@ fn start_unattended(
     tx: &mpsc::Sender<Event>,
     ctx: &egui::Context,
     capture: fn(u32) -> Result<Vec<u8>, String>,
+    enumerate: fn() -> Result<Vec<capture::MonitorInfo>, String>,
     mut commands: mpsc::Receiver<Command>,
+    clipboard_factory: Option<clipboard::Factory>,
 ) -> Result<EndReason, String> {
     if !permitted_ip((*config.address.ip()).into()) {
         return Err("La dirección seleccionada no es local, LAN o Tailscale".into());
@@ -994,7 +1361,7 @@ fn start_unattended(
             )
             .map_err(|error| format!("Identidad TLS persistente inválida: {error}"))?;
     let invitation = encode_invite(&Invite {
-        version: 6,
+        version: 8,
         address: config.address.into(),
         certificate: config.certificate.clone(),
         token: config.token,
@@ -1111,6 +1478,14 @@ fn start_unattended(
             peer_permission: false,
             viewer: false,
             extra: Some(extra),
+            clipboard_factory: clipboard_factory.clone(),
+            clipboard_sync: None,
+            monitors: Some(MonitorSession::Host {
+                active: monitor,
+                pending: None,
+                allowed: true,
+                enumerate,
+            }),
         };
         let result = stream_screen(
             &mut stream,
@@ -1150,15 +1525,36 @@ pub(crate) fn host_unattended(
     tx: mpsc::Sender<Event>,
     ctx: egui::Context,
 ) -> Handle {
-    host_unattended_with_capture(config, monitor, tx, ctx, picture)
+    host_unattended_with_clipboard(
+        config,
+        monitor,
+        tx,
+        ctx,
+        picture,
+        capture::monitors,
+        Some(clipboard::system()),
+    )
 }
 
+#[cfg(test)]
 fn host_unattended_with_capture(
     config: unattended::Config,
     monitor: u32,
     tx: mpsc::Sender<Event>,
     ctx: egui::Context,
     capture: fn(u32) -> Result<Vec<u8>, String>,
+) -> Handle {
+    host_unattended_with_clipboard(config, monitor, tx, ctx, capture, test_monitors, None)
+}
+
+fn host_unattended_with_clipboard(
+    config: unattended::Config,
+    monitor: u32,
+    tx: mpsc::Sender<Event>,
+    ctx: egui::Context,
+    capture: fn(u32) -> Result<Vec<u8>, String>,
+    enumerate: fn() -> Result<Vec<capture::MonitorInfo>, String>,
+    clipboard_factory: Option<clipboard::Factory>,
 ) -> Handle {
     let stop = Arc::new(AtomicBool::new(false));
     let socket = Arc::new(Mutex::new(None));
@@ -1174,7 +1570,9 @@ fn host_unattended_with_capture(
             &tx,
             &ctx,
             capture,
+            enumerate,
             commands_rx,
+            clipboard_factory,
         );
         let result = if flag.load(Ordering::SeqCst) {
             Ok(EndReason::Local)
@@ -1191,15 +1589,44 @@ fn host_unattended_with_capture(
 }
 
 pub fn host(ip: Ipv4Addr, monitor: u32, tx: mpsc::Sender<Event>, ctx: egui::Context) -> Handle {
-    host_with_capture(ip, monitor, tx, ctx, picture)
+    host_with_clipboard(
+        ip,
+        monitor,
+        tx,
+        ctx,
+        picture,
+        capture::monitors,
+        Some(clipboard::system()),
+    )
 }
 
+#[cfg(test)]
+fn test_monitors() -> Result<Vec<capture::MonitorInfo>, String> {
+    Ok(vec![capture::MonitorInfo {
+        id: 0,
+        name: "Pantalla de prueba".into(),
+    }])
+}
+
+#[cfg(test)]
 fn host_with_capture(
     ip: Ipv4Addr,
     monitor: u32,
     tx: mpsc::Sender<Event>,
     ctx: egui::Context,
     capture: fn(u32) -> Result<Vec<u8>, String>,
+) -> Handle {
+    host_with_clipboard(ip, monitor, tx, ctx, capture, test_monitors, None)
+}
+
+fn host_with_clipboard(
+    ip: Ipv4Addr,
+    monitor: u32,
+    tx: mpsc::Sender<Event>,
+    ctx: egui::Context,
+    capture: fn(u32) -> Result<Vec<u8>, String>,
+    enumerate: fn() -> Result<Vec<capture::MonitorInfo>, String>,
+    clipboard_factory: Option<clipboard::Factory>,
 ) -> Handle {
     let stop = Arc::new(AtomicBool::new(false));
     let socket = Arc::new(Mutex::new(None));
@@ -1215,7 +1642,9 @@ fn host_with_capture(
             &tx,
             &ctx,
             capture,
+            enumerate,
             commands_rx,
+            clipboard_factory,
         );
         let result = if flag.load(Ordering::SeqCst) {
             Ok(EndReason::Local)
@@ -1240,10 +1669,11 @@ fn start_viewer(
     frames: &LatestFrame,
     ctx: &egui::Context,
     commands: mpsc::Receiver<Command>,
+    clipboard_factory: Option<clipboard::Factory>,
 ) -> Result<EndReason, String> {
     let invite = parse_invite(encoded)?;
     let version = invite.version;
-    if version == 6 && (password.is_empty() || password.len() > 256) {
+    if matches!(version, 6 | 8) && (password.is_empty() || password.len() > 256) {
         return Err("Introduce la contraseña de acceso desatendido".into());
     }
     let mut roots = RootCertStore::empty();
@@ -1272,7 +1702,7 @@ fn start_viewer(
         socket,
     );
     send_frame(&mut stream, invite.token.as_bytes())?;
-    if version == 6 {
+    if matches!(version, 6 | 8) {
         send_frame(&mut stream, password.as_bytes())?;
     }
     emit(
@@ -1291,7 +1721,7 @@ fn start_viewer(
         Err(error) => return Err(error.into()),
     };
     if response != b"yes" {
-        return Err(if version == 6 {
+        return Err(if matches!(version, 6 | 8) {
             "La invitación o contraseña fue rechazada".into()
         } else {
             "El anfitrión rechazó la conexión".into()
@@ -1328,18 +1758,31 @@ fn start_viewer(
             emit(tx, ctx, Event::KeyboardAuthorized(flags & 4 != 0))?;
         }
         emit(tx, ctx, Event::ClipboardAuthorized(authorized))?;
-        if version == 6 {
+        if authorized {
+            send_frame(&mut stream, &[b'P', 1]).map_err(String::from)?;
+            emit(tx, ctx, Event::ClipboardAvailable(true))?;
+        }
+        if version >= 7 {
+            send_frame(&mut stream, b"L").map_err(String::from)?;
+        }
+        if matches!(version, 6 | 8) {
             emit(tx, ctx, Event::UnattendedSession)?;
         }
         Some(Control {
             commands,
             reader: FrameReader::default(),
             authorized,
-            local_permission: false,
+            local_permission: authorized,
             peer_permission: authorized,
             viewer: true,
             extra: (version >= 4)
                 .then(|| extra::Extra::new(true, flags & 2 != 0, flags & 4 != 0, 0)),
+            clipboard_factory,
+            clipboard_sync: None,
+            monitors: (version >= 7).then_some(MonitorSession::Viewer {
+                pending: None,
+                listing: true,
+            }),
         })
     } else {
         None
@@ -1403,7 +1846,7 @@ pub fn viewer(
     frames: LatestFrame,
     ctx: egui::Context,
 ) -> Handle {
-    viewer_with_password(encoded, String::new(), tx, frames, ctx)
+    viewer_with_clipboard(encoded, String::new(), tx, frames, ctx, None)
 }
 
 pub(crate) fn viewer_with_password(
@@ -1412,6 +1855,24 @@ pub(crate) fn viewer_with_password(
     tx: mpsc::Sender<Event>,
     frames: LatestFrame,
     ctx: egui::Context,
+) -> Handle {
+    viewer_with_clipboard(
+        encoded,
+        password,
+        tx,
+        frames,
+        ctx,
+        Some(clipboard::system()),
+    )
+}
+
+fn viewer_with_clipboard(
+    encoded: String,
+    password: String,
+    tx: mpsc::Sender<Event>,
+    frames: LatestFrame,
+    ctx: egui::Context,
+    clipboard_factory: Option<clipboard::Factory>,
 ) -> Handle {
     let password = Zeroizing::new(password);
     let stop = Arc::new(AtomicBool::new(false));
@@ -1429,6 +1890,7 @@ pub(crate) fn viewer_with_password(
             &frames,
             &ctx,
             commands_rx,
+            clipboard_factory,
         );
         let result = if flag.load(Ordering::SeqCst) {
             Ok(EndReason::Local)
@@ -1447,6 +1909,16 @@ pub(crate) fn viewer_with_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn viewer_with_password(
+        encoded: String,
+        password: String,
+        tx: mpsc::Sender<Event>,
+        frames: LatestFrame,
+        ctx: egui::Context,
+    ) -> Handle {
+        viewer_with_clipboard(encoded, password, tx, frames, ctx, None)
+    }
 
     #[test]
     fn login_limit_blocks_after_five_failures_and_expires() {
@@ -1494,7 +1966,7 @@ mod tests {
             certificate: vec![42; 256],
             token: Uuid::new_v4(),
         };
-        for version in 2..=6 {
+        for version in 2..=8 {
             let candidate = Invite {
                 version,
                 address: invite.address,
@@ -1603,6 +2075,248 @@ mod tests {
         Ok(bytes)
     }
 
+    fn switch_test_monitors() -> Result<Vec<capture::MonitorInfo>, String> {
+        Ok(vec![
+            capture::MonitorInfo {
+                id: 0,
+                name: "Principal".into(),
+            },
+            capture::MonitorInfo {
+                id: 1,
+                name: "Secundaria".into(),
+            },
+            capture::MonitorInfo {
+                id: 2,
+                name: "Desconectada".into(),
+            },
+        ])
+    }
+
+    fn switch_test_picture(id: u32) -> Result<Vec<u8>, String> {
+        let pixel = match id {
+            0 => image::Rgb([240, 0, 0]),
+            1 => image::Rgb([0, 0, 240]),
+            _ => return Err("La pantalla ya no está disponible".into()),
+        };
+        let image = image::RgbImage::from_pixel(8, 8, pixel);
+        let mut bytes = Vec::new();
+        JpegEncoder::new_with_quality(&mut bytes, 90)
+            .encode_image(&image)
+            .map_err(|error| error.to_string())?;
+        Ok(bytes)
+    }
+
+    fn assert_frame_color(frames: &LatestFrame, blue: bool) {
+        let frame = frames.recv_timeout(Duration::from_secs(10)).unwrap();
+        let pixel = frame.pixels[0];
+        if blue {
+            assert!(pixel.b() > 200 && pixel.r() < 30, "imagen: {pixel:?}");
+        } else {
+            assert!(pixel.r() > 200 && pixel.b() < 30, "imagen: {pixel:?}");
+        }
+    }
+
+    #[test]
+    fn monitor_switches_after_permission_and_recovers_from_invalid_screens() {
+        let ctx = egui::Context::default();
+        let (host_tx, host_rx) = mpsc::channel();
+        let host = host_with_clipboard(
+            Ipv4Addr::LOCALHOST,
+            0,
+            host_tx,
+            ctx.clone(),
+            switch_test_picture,
+            switch_test_monitors,
+            None,
+        );
+        let invitation = match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Listening(value) => value,
+            _ => panic!("Se esperaba la invitación"),
+        };
+        let (viewer_tx, viewer_rx) = mpsc::channel();
+        let frames = LatestFrame::default();
+        let viewer = viewer(invitation, viewer_tx, frames.clone(), ctx);
+        match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Request { reply, .. } => reply
+                .send(Approval {
+                    accepted: true,
+                    switch_monitor: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+            _ => panic!("Se esperaba una solicitud"),
+        }
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::RemoteMonitors { monitors, active: 0 } if monitors.len() == 3),
+        );
+        assert_frame_color(&frames, false);
+
+        viewer.select_monitor(1).unwrap();
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::MonitorChanged(1))
+        });
+        frames.take().unwrap();
+        assert_frame_color(&frames, true);
+        viewer.list_monitors().unwrap();
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::RemoteMonitors { monitors, active: 1 } if monitors.len() == 3),
+        );
+
+        for id in [99, 2] {
+            viewer.select_monitor(id).unwrap();
+            wait_for_event(&viewer_rx, |event| matches!(event, Event::MonitorError(_)));
+            frames.take().unwrap();
+            assert_frame_color(&frames, true);
+        }
+        viewer.select_monitor(0).unwrap();
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::MonitorChanged(0))
+        });
+        frames.take().unwrap();
+        assert_frame_color(&frames, false);
+        viewer.cancel();
+        host.cancel();
+    }
+
+    #[test]
+    fn monitor_list_rejects_duplicate_ids_and_missing_active_screen() {
+        let list = MonitorList {
+            active: 4,
+            monitors: vec![capture::MonitorInfo {
+                id: 1,
+                name: "Pantalla".into(),
+            }],
+        };
+        assert!(list.validate().is_err());
+        let list = MonitorList {
+            active: 1,
+            monitors: vec![
+                capture::MonitorInfo {
+                    id: 1,
+                    name: "Una".into(),
+                },
+                capture::MonitorInfo {
+                    id: 1,
+                    name: "Otra".into(),
+                },
+            ],
+        };
+        assert!(list.validate().is_err());
+    }
+
+    #[test]
+    fn monitor_switch_is_denied_without_host_permission() {
+        let ctx = egui::Context::default();
+        let (host_tx, host_rx) = mpsc::channel();
+        let host = host_with_clipboard(
+            Ipv4Addr::LOCALHOST,
+            0,
+            host_tx,
+            ctx.clone(),
+            switch_test_picture,
+            switch_test_monitors,
+            None,
+        );
+        let invitation = match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Listening(value) => value,
+            _ => panic!("Se esperaba la invitación"),
+        };
+        let (viewer_tx, viewer_rx) = mpsc::channel();
+        let frames = LatestFrame::default();
+        let viewer = viewer(invitation, viewer_tx, frames.clone(), ctx);
+        match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Request { reply, .. } => reply.send(true.into()).unwrap(),
+            _ => panic!("Se esperaba una solicitud"),
+        }
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::MonitorError(error) if error.contains("no permitió")),
+        );
+        viewer.select_monitor(1).unwrap();
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::MonitorError(error) if error.contains("no permitió")),
+        );
+        assert_frame_color(&frames, false);
+        viewer.cancel();
+        host.cancel();
+    }
+
+    #[test]
+    fn unattended_monitor_switch_keeps_legacy_invitations_usable() {
+        let root = std::env::temp_dir().join(format!("127desk-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let password = "contraseña de prueba segura";
+        let config = unattended::Config::create(
+            Ipv4Addr::LOCALHOST,
+            "Principal".into(),
+            root.clone(),
+            password,
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let (host_tx, host_rx) = mpsc::channel();
+        let host = host_unattended_with_clipboard(
+            config,
+            0,
+            host_tx,
+            ctx.clone(),
+            switch_test_picture,
+            switch_test_monitors,
+            None,
+        );
+        let invitation = match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Listening(value) => value,
+            _ => panic!("Se esperaba la invitación persistente"),
+        };
+        let (viewer_tx, viewer_rx) = mpsc::channel();
+        let frames = LatestFrame::default();
+        let viewer = viewer_with_password(
+            invitation.clone(),
+            password.into(),
+            viewer_tx,
+            frames.clone(),
+            ctx.clone(),
+        );
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::RemoteMonitors { monitors, active: 0 } if monitors.len() == 3),
+        );
+        viewer.select_monitor(1).unwrap();
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::MonitorChanged(1))
+        });
+        frames.take().unwrap();
+        assert_frame_color(&frames, true);
+        viewer.cancel();
+        wait_for_event(&host_rx, |event| matches!(event, Event::HostReady));
+        drop(viewer);
+
+        let mut old_invite = parse_invite(&invitation).unwrap();
+        old_invite.version = 6;
+        let (viewer_tx, viewer_rx) = mpsc::channel();
+        let frames = LatestFrame::default();
+        let viewer = viewer_with_password(
+            encode_invite(&old_invite).unwrap(),
+            password.into(),
+            viewer_tx,
+            frames.clone(),
+            ctx,
+        );
+        assert_frame_color(&frames, false);
+        while let Ok(event) = viewer_rx.try_recv() {
+            assert!(!matches!(
+                event,
+                Event::RemoteMonitors { .. } | Event::Finished(_)
+            ));
+        }
+        viewer.cancel();
+        host.cancel();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
     fn connected_test_pair(
         clipboard: bool,
     ) -> (
@@ -1617,6 +2331,7 @@ mod tests {
             clipboard,
             mouse: false,
             keyboard: false,
+            switch_monitor: false,
         })
     }
 
@@ -1730,7 +2445,7 @@ mod tests {
             Event::Listening(value) => value,
             _ => panic!("Se esperaba la invitación persistente"),
         };
-        assert_eq!(parse_invite(&invitation).unwrap().version, 6);
+        assert_eq!(parse_invite(&invitation).unwrap().version, 8);
 
         let (wrong_tx, wrong_rx) = mpsc::channel();
         let wrong = viewer_with_password(
@@ -1775,6 +2490,14 @@ mod tests {
         wait_for_event(&viewer_rx, |event| {
             matches!(event, Event::UnattendedSession)
         });
+        wait_for_event(&host_rx, |event| {
+            matches!(event, Event::ClipboardAvailable(true))
+        });
+        viewer.send_clipboard("texto desatendido".into()).unwrap();
+        wait_for_event(
+            &host_rx,
+            |event| matches!(event, Event::ClipboardReceived(text) if text == "texto desatendido"),
+        );
         frames.recv_timeout(Duration::from_secs(10)).unwrap();
         viewer.offer_file(source.clone()).unwrap();
         wait_for_event(
@@ -1959,9 +2682,8 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_requires_both_permissions_and_can_be_revoked() {
+    fn clipboard_is_enabled_automatically_and_legacy_viewers_can_revoke_it() {
         let (host, host_rx, viewer, viewer_rx, _frames) = connected_test_pair(true);
-        viewer.send_clipboard("blocked".into()).unwrap();
         let wait_for = |receiver: &mpsc::Receiver<Event>, predicate: fn(&Event) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -1976,8 +2698,6 @@ mod tests {
                 }
             }
         };
-        wait_for(&viewer_rx, |event| matches!(event, Event::FeatureError(_)));
-        viewer.set_clipboard_permission(true).unwrap();
         wait_for(&viewer_rx, |event| {
             matches!(event, Event::ClipboardAvailable(true))
         });
@@ -2003,6 +2723,164 @@ mod tests {
         wait_for(&host_rx, |event| matches!(event, Event::FeatureError(_)));
         host.cancel();
         viewer.cancel();
+    }
+
+    #[test]
+    fn clipboard_syncs_both_directions_without_echo_or_initial_overwrite() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TestClipboard {
+            text: Arc<Mutex<Option<String>>>,
+            reads: Arc<AtomicUsize>,
+            writes: Arc<AtomicUsize>,
+            fail_writes: Arc<AtomicBool>,
+        }
+        impl clipboard::Backend for TestClipboard {
+            fn read(&mut self) -> Result<Option<String>, String> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(self.text.lock().unwrap().clone())
+            }
+
+            fn write(&mut self, text: &str) -> Result<(), String> {
+                if self.fail_writes.load(Ordering::SeqCst) {
+                    return Err("Portapapeles ocupado".into());
+                }
+                *self.text.lock().unwrap() = Some(text.into());
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        fn backend(
+            initial: &str,
+        ) -> (
+            clipboard::Factory,
+            Arc<Mutex<Option<String>>>,
+            Arc<AtomicUsize>,
+            Arc<AtomicUsize>,
+            Arc<AtomicBool>,
+        ) {
+            let text = Arc::new(Mutex::new(Some(initial.into())));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let writes = Arc::new(AtomicUsize::new(0));
+            let fail_writes = Arc::new(AtomicBool::new(false));
+            let factory = {
+                let text = text.clone();
+                let reads = reads.clone();
+                let writes = writes.clone();
+                let fail_writes = fail_writes.clone();
+                Arc::new(move || {
+                    Ok(Box::new(TestClipboard {
+                        text: text.clone(),
+                        reads: reads.clone(),
+                        writes: writes.clone(),
+                        fail_writes: fail_writes.clone(),
+                    }) as Box<dyn clipboard::Backend>)
+                }) as clipboard::Factory
+            };
+            (factory, text, reads, writes, fail_writes)
+        }
+        fn wait_until(predicate: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !predicate() {
+                assert!(Instant::now() < deadline, "La sincronización no terminó");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        let (host_factory, host_text, host_reads, host_writes, _) = backend("host inicial");
+        let (viewer_factory, viewer_text, viewer_reads, viewer_writes, viewer_fail) =
+            backend("visor inicial");
+        let ctx = egui::Context::default();
+        let (host_tx, host_rx) = mpsc::channel();
+        let host = host_with_clipboard(
+            Ipv4Addr::LOCALHOST,
+            0,
+            host_tx,
+            ctx.clone(),
+            test_picture,
+            test_monitors,
+            Some(host_factory),
+        );
+        let invitation = match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Listening(value) => value,
+            _ => panic!("Se esperaba la invitación"),
+        };
+        let (viewer_tx, viewer_rx) = mpsc::channel();
+        let viewer = viewer_with_clipboard(
+            invitation,
+            String::new(),
+            viewer_tx,
+            LatestFrame::default(),
+            ctx,
+            Some(viewer_factory),
+        );
+        match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Request { reply, .. } => reply
+                .send(Approval {
+                    accepted: true,
+                    clipboard: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+            _ => panic!("Se esperaba la solicitud"),
+        }
+        wait_for_event(&host_rx, |event| {
+            matches!(event, Event::ClipboardAvailable(true))
+        });
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::ClipboardAvailable(true))
+        });
+        wait_until(|| {
+            host_reads.load(Ordering::SeqCst) >= 2 && viewer_reads.load(Ordering::SeqCst) >= 2
+        });
+        assert_eq!(host_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(viewer_writes.load(Ordering::SeqCst), 0);
+
+        *host_text.lock().unwrap() = Some("copia del anfitrión".into());
+        wait_until(|| viewer_text.lock().unwrap().as_deref() == Some("copia del anfitrión"));
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(host_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(viewer_writes.load(Ordering::SeqCst), 1);
+
+        *viewer_text.lock().unwrap() = Some("copia del visor".into());
+        wait_until(|| host_text.lock().unwrap().as_deref() == Some("copia del visor"));
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(host_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(viewer_writes.load(Ordering::SeqCst), 1);
+
+        let largest = "x".repeat(MAX_CLIPBOARD);
+        *host_text.lock().unwrap() = Some(largest.clone());
+        wait_until(|| viewer_text.lock().unwrap().as_ref() == Some(&largest));
+        *host_text.lock().unwrap() = Some("x".repeat(MAX_CLIPBOARD + 1));
+        wait_for_event(
+            &host_rx,
+            |event| matches!(event, Event::ClipboardError(error) if error.contains("64 KiB")),
+        );
+        assert_eq!(viewer_text.lock().unwrap().as_ref(), Some(&largest));
+
+        viewer_fail.store(true, Ordering::SeqCst);
+        *host_text.lock().unwrap() = Some("recuperación".into());
+        wait_for_event(&host_rx, |event| {
+            matches!(event, Event::ClipboardAvailable(true))
+        });
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::ClipboardError(error) if error == "Portapapeles ocupado"),
+        );
+        assert_eq!(viewer_text.lock().unwrap().as_ref(), Some(&largest));
+        viewer_fail.store(false, Ordering::SeqCst);
+        wait_until(|| viewer_text.lock().unwrap().as_deref() == Some("recuperación"));
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::ClipboardAvailable(true))
+        });
+
+        viewer.cancel();
+        expect_finished(&viewer_rx, EndReason::Local);
+        expect_finished(&host_rx, EndReason::ConnectionEnded);
+        *viewer_text.lock().unwrap() = Some("sin conexión".into());
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(host_text.lock().unwrap().as_deref(), Some("recuperación"));
+        host.cancel();
     }
 
     #[test]
@@ -2089,6 +2967,9 @@ mod tests {
             peer_permission: false,
             viewer: false,
             extra: None,
+            clipboard_factory: None,
+            clipboard_sync: None,
+            monitors: None,
         };
         let mut bytes = Vec::new();
         send_frame(&mut bytes, b"Cunwanted").unwrap();
