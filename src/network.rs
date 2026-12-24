@@ -21,6 +21,9 @@ use rustls::{
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::unattended;
 
 mod extra;
 
@@ -30,6 +33,39 @@ const MAX_CLIPBOARD: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(33);
 const INVITE_PREFIX: &str = "127desk:";
+
+#[derive(Default)]
+struct LoginLimit {
+    failures: u8,
+    blocked_until: Option<Instant>,
+}
+
+impl LoginLimit {
+    fn blocked(&mut self, now: Instant) -> bool {
+        if self.blocked_until.is_some_and(|until| now < until) {
+            return true;
+        }
+        if self.blocked_until.take().is_some() {
+            self.failures = 0;
+        }
+        false
+    }
+
+    fn failed(&mut self, now: Instant) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= 5 {
+            self.blocked_until = Some(now + Duration::from_secs(60));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+        self.blocked_until = None;
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Invite {
@@ -56,6 +92,10 @@ pub enum Event {
     ClipboardReceived(String),
     MouseAuthorized(bool),
     MouseRevoked,
+    KeyboardAuthorized(bool),
+    KeyboardRevoked,
+    UnattendedSession,
+    HostReady,
     FeaturesAvailable,
     FileOffer {
         name: String,
@@ -71,6 +111,7 @@ pub struct Approval {
     pub accepted: bool,
     pub clipboard: bool,
     pub mouse: bool,
+    pub keyboard: bool,
 }
 
 enum Command {
@@ -85,6 +126,7 @@ impl From<bool> for Approval {
             accepted,
             clipboard: false,
             mouse: false,
+            keyboard: false,
         }
     }
 }
@@ -206,6 +248,29 @@ impl Handle {
 
     pub fn revoke_mouse(&self) -> Result<(), String> {
         self.extra(extra::Command::RevokeMouse)
+    }
+
+    pub fn keyboard_text(&self, text: String) -> Result<(), String> {
+        if text.is_empty() || text.len() > 4096 {
+            return Err("El texto del teclado remoto supera el límite permitido".into());
+        }
+        self.extra(extra::Command::KeyboardText(text))
+    }
+
+    pub fn keyboard_key(&self, key: egui::Key, pressed: bool) -> Result<(), String> {
+        self.extra(extra::Command::KeyboardKey(key, pressed))
+    }
+
+    pub fn keyboard_modifiers(&self, flags: u8) -> Result<(), String> {
+        self.extra(extra::Command::KeyboardModifiers(flags))
+    }
+
+    pub fn keyboard_release(&self) -> Result<(), String> {
+        self.extra(extra::Command::KeyboardRelease)
+    }
+
+    pub fn revoke_keyboard(&self) -> Result<(), String> {
+        self.extra(extra::Command::RevokeKeyboard)
     }
 
     pub fn offer_file(&self, path: std::path::PathBuf) -> Result<(), String> {
@@ -513,7 +578,7 @@ fn parse_invite(encoded: &str) -> Result<Invite, String> {
         let data = URL_SAFE_NO_PAD
             .decode(compact)
             .map_err(|_| "Invitación inválida")?;
-        if data.len() < 25 || !matches!(data[0], 2 | 3 | 4) {
+        if data.len() < 25 || !matches!(data[0], 2 | 3 | 4 | 5 | 6) {
             return Err("Invitación inválida".into());
         }
         let ip = Ipv4Addr::new(data[1], data[2], data[3], data[4]);
@@ -535,7 +600,7 @@ fn parse_invite(encoded: &str) -> Result<Invite, String> {
             .map_err(|_| "Invitación inválida")?;
         serde_json::from_slice(&decoded).map_err(|_| "Invitación inválida")?
     };
-    if !matches!(invite.version, 1 | 2 | 3 | 4)
+    if !matches!(invite.version, 1 | 2 | 3 | 4 | 5 | 6)
         || !permitted_ip(invite.address.ip())
         || invite.address.port() == 0
         || invite.certificate.is_empty()
@@ -560,7 +625,7 @@ fn encode_invite(invite: &Invite) -> Result<String, String> {
         return Err("Certificado inválido".into());
     }
     let mut bytes = Vec::with_capacity(25 + length as usize);
-    if !matches!(invite.version, 2 | 3 | 4) {
+    if !matches!(invite.version, 2 | 3 | 4 | 5 | 6) {
         return Err("Versión de invitación inválida".into());
     }
     bytes.push(invite.version);
@@ -713,7 +778,7 @@ fn start_host(
             .map_err(|e| format!("No se pudo configurar TLS: {e}"))?;
     let token = Uuid::new_v4();
     let invite = Invite {
-        version: 4,
+        version: 5,
         address,
         certificate,
         token,
@@ -848,7 +913,9 @@ fn start_host(
         }
         if let Err(error) = send_frame(
             &mut stream,
-            &[u8::from(approval.clipboard) | (u8::from(approval.mouse) << 1)],
+            &[u8::from(approval.clipboard)
+                | (u8::from(approval.mouse) << 1)
+                | (u8::from(approval.keyboard) << 2)],
         ) {
             if error.connection_ended() {
                 return Ok(EndReason::ConnectionEnded);
@@ -868,6 +935,7 @@ fn start_host(
             },
         )?;
         emit(tx, ctx, Event::MouseAuthorized(approval.mouse))?;
+        emit(tx, ctx, Event::KeyboardAuthorized(approval.keyboard))?;
         emit(tx, ctx, Event::FeaturesAvailable)?;
         let mut control = Control {
             commands,
@@ -876,7 +944,12 @@ fn start_host(
             local_permission: approval.clipboard,
             peer_permission: false,
             viewer: false,
-            extra: Some(extra::Extra::new(false, approval.mouse, monitor)),
+            extra: Some(extra::Extra::new(
+                false,
+                approval.mouse,
+                approval.keyboard,
+                monitor,
+            )),
         };
         return stream_screen(
             &mut stream,
@@ -887,6 +960,234 @@ fn start_host(
         );
     }
     Ok(EndReason::Local)
+}
+
+fn start_unattended(
+    config: unattended::Config,
+    monitor: u32,
+    stop: &AtomicBool,
+    active_socket: &Mutex<Option<TcpStream>>,
+    tx: &mpsc::Sender<Event>,
+    ctx: &egui::Context,
+    capture: fn(u32) -> Result<Vec<u8>, String>,
+    mut commands: mpsc::Receiver<Command>,
+) -> Result<EndReason, String> {
+    if !permitted_ip((*config.address.ip()).into()) {
+        return Err("La dirección seleccionada no es local, LAN o Tailscale".into());
+    }
+    if !config.download_dir.is_dir() {
+        return Err("La carpeta para recibir archivos ya no está disponible".into());
+    }
+    let listener = TcpListener::bind(config.address)
+        .map_err(|error| format!("No se pudo abrir el puerto persistente: {error}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
+    let tls =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|error| format!("No se pudo configurar TLS: {error}"))?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(config.certificate.clone())],
+                PrivatePkcs8KeyDer::from(config.private_key.clone()).into(),
+            )
+            .map_err(|error| format!("Identidad TLS persistente inválida: {error}"))?;
+    let invitation = encode_invite(&Invite {
+        version: 6,
+        address: config.address.into(),
+        certificate: config.certificate.clone(),
+        token: config.token,
+    })?;
+    emit(tx, ctx, Event::Listening(invitation))?;
+    let mut limit = LoginLimit::default();
+    while !stop.load(Ordering::SeqCst) {
+        let (socket, peer) = match listener.accept() {
+            Ok(connection) => connection,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(error) => return Err(format!("Error al aceptar conexión: {error}")),
+        };
+        if limit.blocked(Instant::now()) {
+            drop(socket);
+            continue;
+        }
+        if let Err(error) = configure_socket(&socket) {
+            emit(
+                tx,
+                ctx,
+                Event::Status(format!("Conexión rechazada: {error}")),
+            )?;
+            continue;
+        }
+        *active_socket
+            .lock()
+            .map_err(|_| "Error interno de conexión")? =
+            Some(socket.try_clone().map_err(|error| error.to_string())?);
+        let mut stream = StreamOwned::new(
+            ServerConnection::new(Arc::new(tls.clone())).map_err(|error| error.to_string())?,
+            socket,
+        );
+        let authenticated = (|| -> Result<bool, String> {
+            let token = receive_frame(&mut stream, 16).map_err(String::from)?;
+            if token.len() != 16 || token.ct_eq(config.token.as_bytes()).unwrap_u8() != 1 {
+                return Ok(false);
+            }
+            let password = Zeroizing::new(receive_frame(&mut stream, 256).map_err(String::from)?);
+            config.verify_password(&password)
+        })();
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let valid = match authenticated {
+            Ok(valid) => valid,
+            Err(error) => {
+                emit(
+                    tx,
+                    ctx,
+                    Event::Status(format!("Conexión rechazada: {error}")),
+                )?;
+                false
+            }
+        };
+        if !valid {
+            if let Err(error) = send_frame(&mut stream, b"no") {
+                eprintln!("No se pudo notificar el rechazo: {error}");
+            }
+            if limit.failed(Instant::now()) {
+                emit(
+                    tx,
+                    ctx,
+                    Event::Status(
+                        "Demasiados intentos; acceso bloqueado durante 60 segundos".into(),
+                    ),
+                )?;
+            } else {
+                emit(tx, ctx, Event::Status("Autenticación rechazada".into()))?;
+            }
+            *active_socket
+                .lock()
+                .map_err(|_| "Error interno de conexión")? = None;
+            continue;
+        }
+        limit.succeeded();
+        if let Err(error) =
+            send_frame(&mut stream, b"yes").and_then(|_| send_frame(&mut stream, &[7]))
+        {
+            emit(
+                tx,
+                ctx,
+                Event::Status(format!("Conexión interrumpida: {error}")),
+            )?;
+            *active_socket
+                .lock()
+                .map_err(|_| "Error interno de conexión")? = None;
+            continue;
+        }
+        stream
+            .sock
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .map_err(|error| format!("No se pudo configurar la conexión: {error}"))?;
+        emit(
+            tx,
+            ctx,
+            Event::Sharing {
+                peer,
+                clipboard: true,
+            },
+        )?;
+        emit(tx, ctx, Event::MouseAuthorized(true))?;
+        emit(tx, ctx, Event::KeyboardAuthorized(true))?;
+        emit(tx, ctx, Event::FeaturesAvailable)?;
+        let mut extra = extra::Extra::new(false, true, true, monitor);
+        extra.set_automatic_directory(config.download_dir.clone());
+        let mut control = Control {
+            commands,
+            reader: FrameReader::default(),
+            authorized: true,
+            local_permission: true,
+            peer_permission: false,
+            viewer: false,
+            extra: Some(extra),
+        };
+        let result = stream_screen(
+            &mut stream,
+            monitor,
+            stop,
+            capture,
+            Some((&mut control, tx, ctx)),
+        );
+        commands = control.commands;
+        while commands.try_recv().is_ok() {}
+        *active_socket
+            .lock()
+            .map_err(|_| "Error interno de conexión")? = None;
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        emit(tx, ctx, Event::HostReady)?;
+        if let Err(error) = result {
+            emit(
+                tx,
+                ctx,
+                Event::FeatureError(format!("Sesión terminada: {error}")),
+            )?;
+        }
+        emit(
+            tx,
+            ctx,
+            Event::Status("Sesión terminada; esperando conexión".into()),
+        )?;
+    }
+    Ok(EndReason::Local)
+}
+
+pub(crate) fn host_unattended(
+    config: unattended::Config,
+    monitor: u32,
+    tx: mpsc::Sender<Event>,
+    ctx: egui::Context,
+) -> Handle {
+    host_unattended_with_capture(config, monitor, tx, ctx, picture)
+}
+
+fn host_unattended_with_capture(
+    config: unattended::Config,
+    monitor: u32,
+    tx: mpsc::Sender<Event>,
+    ctx: egui::Context,
+    capture: fn(u32) -> Result<Vec<u8>, String>,
+) -> Handle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let socket = Arc::new(Mutex::new(None));
+    let flag = stop.clone();
+    let active_socket = socket.clone();
+    let (commands_tx, commands_rx) = mpsc::sync_channel(16);
+    thread::spawn(move || {
+        let result = start_unattended(
+            config,
+            monitor,
+            &flag,
+            &active_socket,
+            &tx,
+            &ctx,
+            capture,
+            commands_rx,
+        );
+        let result = if flag.load(Ordering::SeqCst) {
+            Ok(EndReason::Local)
+        } else {
+            result
+        };
+        let _ = emit(&tx, &ctx, Event::Finished(result));
+    });
+    Handle {
+        stop,
+        socket,
+        commands: commands_tx,
+    }
 }
 
 pub fn host(ip: Ipv4Addr, monitor: u32, tx: mpsc::Sender<Event>, ctx: egui::Context) -> Handle {
@@ -932,6 +1233,7 @@ fn host_with_capture(
 
 fn start_viewer(
     encoded: &str,
+    password: &str,
     stop: &AtomicBool,
     active_socket: &Mutex<Option<TcpStream>>,
     tx: &mpsc::Sender<Event>,
@@ -941,6 +1243,9 @@ fn start_viewer(
 ) -> Result<EndReason, String> {
     let invite = parse_invite(encoded)?;
     let version = invite.version;
+    if version == 6 && (password.is_empty() || password.len() > 256) {
+        return Err("Introduce la contraseña de acceso desatendido".into());
+    }
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from(invite.certificate))
@@ -967,6 +1272,9 @@ fn start_viewer(
         socket,
     );
     send_frame(&mut stream, invite.token.as_bytes())?;
+    if version == 6 {
+        send_frame(&mut stream, password.as_bytes())?;
+    }
     emit(
         tx,
         ctx,
@@ -983,7 +1291,11 @@ fn start_viewer(
         Err(error) => return Err(error.into()),
     };
     if response != b"yes" {
-        return Err("El anfitrión rechazó la conexión".into());
+        return Err(if version == 6 {
+            "La invitación o contraseña fue rechazada".into()
+        } else {
+            "El anfitrión rechazó la conexión".into()
+        });
     }
     let mut control = if version >= 3 {
         let flags = match receive_until(&mut stream, stop, 1, IO_TIMEOUT) {
@@ -993,7 +1305,18 @@ fn start_viewer(
             Err(error) => return Err(error.into()),
         };
         let flags = match flags.as_slice() {
-            [flags] if *flags <= if version == 3 { 1 } else { 3 } => *flags,
+            [flags]
+                if *flags
+                    <= if version == 3 {
+                        1
+                    } else if version == 4 {
+                        3
+                    } else {
+                        7
+                    } =>
+            {
+                *flags
+            }
             _ => return Err("Permisos de sesión inválidos".into()),
         };
         let authorized = flags & 1 != 0;
@@ -1001,7 +1324,13 @@ fn start_viewer(
             emit(tx, ctx, Event::MouseAuthorized(flags & 2 != 0))?;
             emit(tx, ctx, Event::FeaturesAvailable)?;
         }
+        if version >= 5 {
+            emit(tx, ctx, Event::KeyboardAuthorized(flags & 4 != 0))?;
+        }
         emit(tx, ctx, Event::ClipboardAuthorized(authorized))?;
+        if version == 6 {
+            emit(tx, ctx, Event::UnattendedSession)?;
+        }
         Some(Control {
             commands,
             reader: FrameReader::default(),
@@ -1009,7 +1338,8 @@ fn start_viewer(
             local_permission: false,
             peer_permission: authorized,
             viewer: true,
-            extra: (version >= 4).then(|| extra::Extra::new(true, flags & 2 != 0, 0)),
+            extra: (version >= 4)
+                .then(|| extra::Extra::new(true, flags & 2 != 0, flags & 4 != 0, 0)),
         })
     } else {
         None
@@ -1066,12 +1396,24 @@ fn start_viewer(
     Ok(EndReason::Local)
 }
 
+#[cfg(test)]
 pub fn viewer(
     encoded: String,
     tx: mpsc::Sender<Event>,
     frames: LatestFrame,
     ctx: egui::Context,
 ) -> Handle {
+    viewer_with_password(encoded, String::new(), tx, frames, ctx)
+}
+
+pub(crate) fn viewer_with_password(
+    encoded: String,
+    password: String,
+    tx: mpsc::Sender<Event>,
+    frames: LatestFrame,
+    ctx: egui::Context,
+) -> Handle {
+    let password = Zeroizing::new(password);
     let stop = Arc::new(AtomicBool::new(false));
     let socket = Arc::new(Mutex::new(None));
     let flag = stop.clone();
@@ -1080,6 +1422,7 @@ pub fn viewer(
     thread::spawn(move || {
         let result = start_viewer(
             &encoded,
+            &password,
             &flag,
             &active_socket,
             &tx,
@@ -1104,6 +1447,22 @@ pub fn viewer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_limit_blocks_after_five_failures_and_expires() {
+        let now = Instant::now();
+        let mut limit = LoginLimit::default();
+        for _ in 0..4 {
+            assert!(!limit.failed(now));
+            assert!(!limit.blocked(now));
+        }
+        assert!(limit.failed(now));
+        assert!(limit.blocked(now + Duration::from_secs(59)));
+        assert!(!limit.blocked(now + Duration::from_secs(60)));
+        assert!(!limit.failed(now + Duration::from_secs(60)));
+        limit.succeeded();
+        assert!(!limit.blocked(now + Duration::from_secs(61)));
+    }
 
     #[test]
     fn rejects_public_and_malformed_invitations() {
@@ -1135,6 +1494,17 @@ mod tests {
             certificate: vec![42; 256],
             token: Uuid::new_v4(),
         };
+        for version in 2..=6 {
+            let candidate = Invite {
+                version,
+                address: invite.address,
+                certificate: invite.certificate.clone(),
+                token: invite.token,
+            };
+            let decoded = parse_invite(&encode_invite(&candidate).unwrap()).unwrap();
+            assert_eq!(decoded.version, version);
+            assert_eq!(decoded.token, invite.token);
+        }
         let encoded = encode_invite(&invite).unwrap();
         let decoded = parse_invite(&encoded).unwrap();
         assert_eq!(decoded.address, invite.address);
@@ -1242,6 +1612,23 @@ mod tests {
         mpsc::Receiver<Event>,
         LatestFrame,
     ) {
+        connected_test_pair_with_approval(Approval {
+            accepted: true,
+            clipboard,
+            mouse: false,
+            keyboard: false,
+        })
+    }
+
+    fn connected_test_pair_with_approval(
+        approval: Approval,
+    ) -> (
+        Handle,
+        mpsc::Receiver<Event>,
+        Handle,
+        mpsc::Receiver<Event>,
+        LatestFrame,
+    ) {
         let ctx = egui::Context::default();
         let (host_tx, host_rx) = mpsc::channel();
         let host_handle =
@@ -1254,13 +1641,7 @@ mod tests {
         let frames_rx = LatestFrame::default();
         let viewer_handle = viewer(invitation, viewer_tx, frames_rx.clone(), ctx);
         match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
-            Event::Request { reply, .. } => reply
-                .send(Approval {
-                    accepted: true,
-                    clipboard,
-                    mouse: false,
-                })
-                .unwrap(),
+            Event::Request { reply, .. } => reply.send(approval).unwrap(),
             _ => panic!("Se esperaba una solicitud"),
         }
         frames_rx
@@ -1297,6 +1678,217 @@ mod tests {
                 panic!("La sesión terminó: {result:?}");
             }
         }
+    }
+
+    #[test]
+    fn keyboard_permission_is_negotiated_and_can_be_revoked() {
+        let approval = Approval {
+            accepted: true,
+            keyboard: true,
+            ..Default::default()
+        };
+        let (host, host_rx, viewer, viewer_rx, _) = connected_test_pair_with_approval(approval);
+        wait_for_event(&host_rx, |event| {
+            matches!(event, Event::KeyboardAuthorized(true))
+        });
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::KeyboardAuthorized(true))
+        });
+        host.revoke_keyboard().unwrap();
+        wait_for_event(&viewer_rx, |event| matches!(event, Event::KeyboardRevoked));
+        viewer.keyboard_text("secret".into()).unwrap();
+        wait_for_event(&viewer_rx, |event| matches!(event, Event::FeatureError(_)));
+        viewer.cancel();
+        host.cancel();
+    }
+
+    #[test]
+    fn unattended_authentication_reconnect_and_automatic_files() {
+        use std::fs;
+
+        let root = std::env::temp_dir().join(format!("127desk-test-{}", Uuid::new_v4()));
+        let received = root.join("received");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&received).unwrap();
+        let source = root.join("example.txt");
+        fs::write(&source, b"example").unwrap();
+        let password = "una contraseña de prueba";
+        let config = unattended::Config::create(
+            Ipv4Addr::LOCALHOST,
+            "test".into(),
+            received.clone(),
+            password,
+        )
+        .unwrap();
+        let config_path = root.join("unattended.json");
+        unattended::save(&config_path, &config).unwrap();
+        let ctx = egui::Context::default();
+        let (host_tx, host_rx) = mpsc::channel();
+        let host =
+            host_unattended_with_capture(config.clone(), 0, host_tx, ctx.clone(), test_picture);
+        let invitation = match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Listening(value) => value,
+            _ => panic!("Se esperaba la invitación persistente"),
+        };
+        assert_eq!(parse_invite(&invitation).unwrap().version, 6);
+
+        let (wrong_tx, wrong_rx) = mpsc::channel();
+        let wrong = viewer_with_password(
+            invitation.clone(),
+            "contraseña incorrecta".into(),
+            wrong_tx,
+            LatestFrame::default(),
+            ctx.clone(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match wrong_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                Event::Finished(Err(error)) => {
+                    assert!(error.contains("rechazada"));
+                    break;
+                }
+                Event::Finished(other) => panic!("No se rechazó la contraseña: {other:?}"),
+                _ => {}
+            }
+        }
+        assert!(!matches!(host_rx.try_recv(), Ok(Event::Request { .. })));
+        drop(wrong);
+
+        let (viewer_tx, viewer_rx) = mpsc::channel();
+        let frames = LatestFrame::default();
+        let viewer = viewer_with_password(
+            invitation.clone(),
+            password.into(),
+            viewer_tx,
+            frames.clone(),
+            ctx.clone(),
+        );
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::MouseAuthorized(true))
+        });
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::KeyboardAuthorized(true))
+        });
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::UnattendedSession)
+        });
+        frames.recv_timeout(Duration::from_secs(10)).unwrap();
+        viewer.offer_file(source.clone()).unwrap();
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::TransferStatus(status) if status == "Archivo recibido por el anfitrión"),
+        );
+        assert_eq!(fs::read(received.join("example.txt")).unwrap(), b"example");
+        viewer.offer_file(source.clone()).unwrap();
+        wait_for_event(
+            &viewer_rx,
+            |event| matches!(event, Event::TransferStatus(status) if status == "El anfitrión rechazó el archivo"),
+        );
+        assert_eq!(fs::read(received.join("example.txt")).unwrap(), b"example");
+        viewer.cancel();
+        wait_for_event(&host_rx, |event| matches!(event, Event::HostReady));
+        drop(viewer);
+
+        let (viewer_tx, viewer_rx) = mpsc::channel();
+        let viewer = viewer_with_password(
+            invitation.clone(),
+            password.into(),
+            viewer_tx,
+            LatestFrame::default(),
+            ctx.clone(),
+        );
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::UnattendedSession)
+        });
+        viewer.cancel();
+        wait_for_event(&host_rx, |event| matches!(event, Event::HostReady));
+        host.cancel();
+        expect_finished(&host_rx, EndReason::Local);
+        drop(viewer);
+        drop(host);
+
+        let (host_tx, host_rx) = mpsc::channel();
+        let restored_config = unattended::load(&config_path).unwrap().unwrap();
+        let host =
+            host_unattended_with_capture(restored_config, 0, host_tx, ctx.clone(), test_picture);
+        let restored = match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Listening(value) => value,
+            _ => panic!("No se restauró la invitación"),
+        };
+        assert_eq!(invitation, restored);
+        let (viewer_tx, viewer_rx) = mpsc::channel();
+        let viewer = viewer_with_password(
+            invitation,
+            password.into(),
+            viewer_tx,
+            LatestFrame::default(),
+            ctx,
+        );
+        wait_for_event(&viewer_rx, |event| {
+            matches!(event, Event::UnattendedSession)
+        });
+        viewer.cancel();
+        host.cancel();
+        expect_finished(&host_rx, EndReason::Local);
+        fs::remove_file(received.join("example.txt")).unwrap();
+        fs::remove_file(source).unwrap();
+        unattended::remove(&config_path).unwrap();
+        fs::remove_dir(received).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn unattended_host_blocks_repeated_bad_invitations() {
+        let directory = std::env::temp_dir();
+        let config = unattended::Config::create(
+            Ipv4Addr::LOCALHOST,
+            "test".into(),
+            directory,
+            "una contraseña de prueba",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let (host_tx, host_rx) = mpsc::channel();
+        let host = host_unattended_with_capture(config, 0, host_tx, ctx.clone(), test_picture);
+        let invitation = match host_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Event::Listening(value) => value,
+            _ => panic!("Se esperaba la invitación persistente"),
+        };
+        let mut bad = parse_invite(&invitation).unwrap();
+        bad.token = Uuid::new_v4();
+        let bad = encode_invite(&bad).unwrap();
+        for _ in 0..5 {
+            let (tx, rx) = mpsc::channel();
+            let viewer = viewer_with_password(
+                bad.clone(),
+                "una contraseña de prueba".into(),
+                tx,
+                LatestFrame::default(),
+                ctx.clone(),
+            );
+            wait_for_event(&rx, |event| matches!(event, Event::Finished(_)));
+            drop(viewer);
+        }
+        wait_for_event(
+            &host_rx,
+            |event| matches!(event, Event::Status(status) if status.contains("bloqueado")),
+        );
+        let (tx, rx) = mpsc::channel();
+        let viewer = viewer_with_password(
+            invitation,
+            "una contraseña de prueba".into(),
+            tx,
+            LatestFrame::default(),
+            ctx,
+        );
+        wait_for_event(&rx, |event| matches!(event, Event::Finished(_)));
+        assert!(!matches!(host_rx.try_recv(), Ok(Event::Sharing { .. })));
+        viewer.cancel();
+        host.cancel();
+        expect_finished(&host_rx, EndReason::Local);
     }
 
     #[test]

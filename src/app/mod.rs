@@ -2,13 +2,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 use eframe::egui::{self, TextureHandle};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     capture::{self, MonitorInfo},
     discovery::Discovery,
-    network,
+    network, unattended,
 };
 
+mod tray;
 mod view;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionRole {
@@ -40,9 +42,22 @@ pub(crate) struct Desktop {
     selected_address: usize,
     invitation: String,
     remote_invitation: String,
+    remote_password: Zeroizing<String>,
+    setup_password: Zeroizing<String>,
+    unattended: Option<unattended::Config>,
+    unattended_path: Option<std::path::PathBuf>,
+    download_directory: Option<std::path::PathBuf>,
+    autostart_enabled: bool,
+    tray: Option<tray::Tray>,
+    tray_attempted: bool,
+    tray_checked: std::time::Instant,
+    window_hidden: bool,
+    start_in_tray: bool,
+    exit_requested: bool,
     request: Option<(std::net::SocketAddr, Sender<network::Approval>)>,
     request_clipboard: bool,
     request_mouse: bool,
+    request_keyboard: bool,
     clipboard_authorized: bool,
     clipboard_enabled: bool,
     clipboard_available: bool,
@@ -50,6 +65,11 @@ pub(crate) struct Desktop {
     features_available: bool,
     mouse_authorized: bool,
     mouse_enabled: bool,
+    keyboard_authorized: bool,
+    keyboard_enabled: bool,
+    keyboard_active: bool,
+    keyboard_modifiers: u8,
+    keyboard_pressed: Vec<egui::Key>,
     mouse_pressed: [bool; 3],
     last_mouse_move: Option<std::time::Instant>,
     pending_mouse_move: Option<(u16, u16)>,
@@ -71,12 +91,30 @@ impl Desktop {
             Ok(discovery) => (Some(discovery), None),
             Err(error) => (None, Some(error)),
         };
+        let (unattended_path, unattended, config_error) = match unattended::config_path() {
+            Ok(path) => match unattended::load(&path) {
+                Ok(config) => (Some(path), config, None),
+                Err(error) => (Some(path), None, Some(error)),
+            },
+            Err(error) => (None, None, Some(error)),
+        };
+        let (autostart_enabled, autostart_error) = match unattended::autostart_enabled() {
+            Ok(enabled) => (enabled, None),
+            Err(error) => (false, Some(error)),
+        };
+        let download_directory = unattended
+            .as_ref()
+            .map(|config| config.download_dir.clone())
+            .or_else(|| {
+                directories::UserDirs::new()
+                    .and_then(|dirs| dirs.download_dir().map(std::path::Path::to_path_buf))
+            });
         let mut desktop = Self {
             monitors: Vec::new(),
             selected: 0,
             image: None,
             busy: false,
-            error: network_error,
+            error: config_error.or(autostart_error).or(network_error),
             sender,
             receiver,
             network_sender,
@@ -90,9 +128,22 @@ impl Desktop {
             selected_address: 0,
             invitation: String::new(),
             remote_invitation: String::new(),
+            remote_password: Zeroizing::new(String::new()),
+            setup_password: Zeroizing::new(String::new()),
+            unattended,
+            unattended_path,
+            download_directory,
+            autostart_enabled,
+            tray: None,
+            tray_attempted: false,
+            tray_checked: std::time::Instant::now(),
+            window_hidden: false,
+            start_in_tray: std::env::args_os().any(|arg| arg == "--tray"),
+            exit_requested: false,
             request: None,
             request_clipboard: false,
             request_mouse: false,
+            request_keyboard: false,
             clipboard_authorized: false,
             clipboard_enabled: false,
             clipboard_available: false,
@@ -100,6 +151,11 @@ impl Desktop {
             features_available: false,
             mouse_authorized: false,
             mouse_enabled: false,
+            keyboard_authorized: false,
+            keyboard_enabled: false,
+            keyboard_active: false,
+            keyboard_modifiers: 0,
+            keyboard_pressed: Vec::new(),
             mouse_pressed: [false; 3],
             last_mouse_move: None,
             pending_mouse_move: None,
@@ -107,7 +163,11 @@ impl Desktop {
             transfer_status: String::new(),
             network_status: "Sin conexión".into(),
         };
+        let startup_error = desktop.error.take();
         desktop.refresh(ctx);
+        if startup_error.is_some() {
+            desktop.error = startup_error;
+        }
         desktop
     }
 
@@ -168,12 +228,124 @@ impl Desktop {
         self.image = None;
         self.network_status = "Conectando...".into();
         self.role = Some(SessionRole::Viewer);
-        self.connection = Some(network::viewer(
+        self.connection = Some(network::viewer_with_password(
             std::mem::take(&mut self.remote_invitation),
+            std::mem::take(&mut *self.remote_password),
             self.network_sender.clone(),
             self.frames.clone(),
             ctx.clone(),
         ));
+    }
+
+    fn start_unattended(&mut self, ctx: &egui::Context) {
+        if let Err(error) = unattended::check_desktop() {
+            self.error = Some(error);
+            return;
+        }
+        let Some(config) = self.unattended.as_ref() else {
+            return;
+        };
+        let mut matches = self
+            .monitors
+            .iter()
+            .filter(|monitor| monitor.name == config.monitor_name);
+        let Some(monitor) = matches.next() else {
+            self.error =
+                Some("La pantalla configurada para acceso desatendido no está disponible".into());
+            return;
+        };
+        if matches.next().is_some() {
+            self.error = Some("Hay varias pantallas con el mismo nombre; no se puede identificar la pantalla configurada".into());
+            return;
+        }
+        self.error = None;
+        self.role = Some(SessionRole::Host);
+        self.network_status = "Iniciando acceso desatendido...".into();
+        self.connection = Some(network::host_unattended(
+            config.clone(),
+            monitor.id,
+            self.network_sender.clone(),
+            ctx.clone(),
+        ));
+    }
+
+    fn enable_unattended(&mut self, ctx: &egui::Context) {
+        let result = (|| {
+            unattended::check_desktop()?;
+            let path = self
+                .unattended_path
+                .as_ref()
+                .ok_or("No hay carpeta de configuración")?;
+            let directory = self
+                .download_directory
+                .clone()
+                .ok_or("Selecciona una carpeta para recibir archivos")?;
+            let monitor = self
+                .monitors
+                .get(self.selected)
+                .ok_or("Selecciona una pantalla")?;
+            if self
+                .monitors
+                .iter()
+                .filter(|item| item.name == monitor.name)
+                .count()
+                != 1
+            {
+                return Err("La pantalla seleccionada no tiene un nombre único".into());
+            }
+            let ip = *self
+                .addresses
+                .get(self.selected_address)
+                .ok_or("Selecciona una dirección de red")?;
+            let config = unattended::Config::create(
+                ip,
+                monitor.name.clone(),
+                directory,
+                &self.setup_password,
+            )?;
+            unattended::save(path, &config)?;
+            Ok::<_, String>(config)
+        })();
+        self.setup_password.zeroize();
+        match result {
+            Ok(config) => {
+                self.unattended = Some(config);
+                self.tray_attempted = false;
+                self.start_unattended(ctx);
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn disable_unattended(&mut self) {
+        let result = (|| {
+            unattended::set_autostart(false)?;
+            let path = self
+                .unattended_path
+                .as_ref()
+                .ok_or("No hay carpeta de configuración")?;
+            unattended::remove(path)
+        })();
+        match result {
+            Ok(()) => {
+                if self.role == Some(SessionRole::Host) {
+                    self.disconnect();
+                }
+                self.unattended = None;
+                self.autostart_enabled = false;
+                self.tray = None;
+                self.tray_attempted = false;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn set_autostart(&mut self, enabled: bool) {
+        let result = unattended::set_autostart(enabled);
+        match result {
+            Ok(()) => self.autostart_enabled = enabled,
+            Err(error) => self.error = Some(error),
+        }
     }
 
     fn disconnect(&mut self) {
@@ -184,6 +356,8 @@ impl Desktop {
             self.clipboard_enabled = false;
             self.clipboard_available = false;
             self.mouse_enabled = false;
+            self.keyboard_enabled = false;
+            self.keyboard_active = false;
             self.pending_mouse_move = None;
             self.file_offer = None;
             self.network_status = "Desconectando...".into();
@@ -233,9 +407,27 @@ impl Desktop {
                 Event::Monitors(Ok(monitors)) => {
                     self.monitors = monitors;
                     self.selected = 0;
+                    if let Some(config) = &self.unattended {
+                        if let Some(index) = self
+                            .monitors
+                            .iter()
+                            .position(|monitor| monitor.name == config.monitor_name)
+                        {
+                            self.selected = index;
+                        }
+                        if let Some(index) = self
+                            .addresses
+                            .iter()
+                            .position(|address| address == config.address.ip())
+                        {
+                            self.selected_address = index;
+                        }
+                    }
                     self.image = None;
                     if self.monitors.is_empty() {
                         self.error = Some("No se encontraron pantallas.".to_owned());
+                    } else if self.unattended.is_some() && self.connection.is_none() {
+                        self.start_unattended(ctx);
                     }
                 }
                 Event::Capture(Ok(image)) => {
@@ -270,6 +462,7 @@ impl Desktop {
                         self.request = Some((peer, reply));
                         self.request_clipboard = false;
                         self.request_mouse = false;
+                        self.request_keyboard = false;
                         self.network_status = "Solicitud de acceso".into();
                     }
                 }
@@ -286,7 +479,9 @@ impl Desktop {
                         !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
                     }) {
                         self.network_status = format!("Compartiendo con {peer}");
-                        self.invitation.clear();
+                        if self.unattended.is_none() {
+                            self.invitation.clear();
+                        }
                         self.clipboard_authorized = clipboard;
                         self.clipboard_enabled = clipboard;
                     }
@@ -341,6 +536,66 @@ impl Desktop {
                     self.mouse_pressed = [false; 3];
                     self.pending_mouse_move = None;
                 }
+                network::Event::KeyboardAuthorized(authorized) => {
+                    if self.connection.as_ref().is_some_and(|connection| {
+                        !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                    }) {
+                        self.keyboard_authorized = authorized;
+                    }
+                }
+                network::Event::KeyboardRevoked => {
+                    self.keyboard_authorized = false;
+                    self.keyboard_enabled = false;
+                    self.keyboard_active = false;
+                    self.keyboard_pressed.clear();
+                    self.keyboard_modifiers = 0;
+                }
+                network::Event::UnattendedSession => {
+                    if self.role == Some(SessionRole::Viewer) {
+                        if let Some(connection) = &self.connection {
+                            if !connection.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                match connection.set_clipboard_permission(true) {
+                                    Ok(()) => {
+                                        self.clipboard_enabled = true;
+                                        self.mouse_enabled = true;
+                                        self.keyboard_enabled = true;
+                                    }
+                                    Err(error) => {
+                                        self.error = Some(error);
+                                        self.disconnect();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                network::Event::HostReady => {
+                    if self.unattended.is_none()
+                        || !self.connection.as_ref().is_some_and(|connection| {
+                            !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
+                        })
+                    {
+                        continue;
+                    }
+                    self.clipboard_authorized = false;
+                    self.clipboard_enabled = false;
+                    self.clipboard_available = false;
+                    self.mouse_authorized = false;
+                    self.keyboard_authorized = false;
+                    self.features_available = false;
+                    self.file_offer = None;
+                    if self.transfer_status.starts_with("Recibiendo archivo") {
+                        self.error = Some("La transferencia se interrumpió; el archivo incompleto permanece en el destino.".into());
+                    }
+                    self.transfer_status.clear();
+                    if let Some(discovery) = &mut self.discovery {
+                        if let Err(error) = network::invite_address(&self.invitation)
+                            .and_then(|address| discovery.advertise(address))
+                        {
+                            self.discovery_error = Some(error);
+                        }
+                    }
+                }
                 network::Event::FileOffer { name, size } => {
                     if self.connection.as_ref().is_some_and(|connection| {
                         !connection.stop.load(std::sync::atomic::Ordering::SeqCst)
@@ -351,19 +606,29 @@ impl Desktop {
                 network::Event::TransferStatus(status) => self.transfer_status = status,
                 network::Event::FeatureError(error) => self.error = Some(error),
                 network::Event::Finished(result) => {
-                    let partial_file = self.transfer_status == "Recibiendo archivo";
+                    if self.start_in_tray {
+                        self.start_in_tray = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    }
+                    let partial_file = self.transfer_status.starts_with("Recibiendo archivo");
                     self.connection = None;
                     self.role = None;
                     self.invitation.clear();
                     self.request = None;
                     self.request_clipboard = false;
                     self.request_mouse = false;
+                    self.request_keyboard = false;
                     self.clipboard_authorized = false;
                     self.clipboard_enabled = false;
                     self.clipboard_available = false;
                     self.features_available = false;
                     self.mouse_authorized = false;
                     self.mouse_enabled = false;
+                    self.keyboard_authorized = false;
+                    self.keyboard_enabled = false;
+                    self.keyboard_active = false;
+                    self.keyboard_modifiers = 0;
+                    self.keyboard_pressed.clear();
                     self.mouse_pressed = [false; 3];
                     self.last_mouse_move = None;
                     self.pending_mouse_move = None;
@@ -451,9 +716,22 @@ mod tests {
             selected_address: 0,
             invitation: String::new(),
             remote_invitation: String::new(),
+            remote_password: Zeroizing::new(String::new()),
+            setup_password: Zeroizing::new(String::new()),
+            unattended: None,
+            unattended_path: None,
+            download_directory: None,
+            autostart_enabled: false,
+            tray: None,
+            tray_attempted: false,
+            tray_checked: std::time::Instant::now(),
+            window_hidden: false,
+            start_in_tray: false,
+            exit_requested: false,
             request: None,
             request_clipboard: false,
             request_mouse: false,
+            request_keyboard: false,
             clipboard_authorized: false,
             clipboard_enabled: false,
             clipboard_available: false,
@@ -461,6 +739,11 @@ mod tests {
             features_available: false,
             mouse_authorized: false,
             mouse_enabled: false,
+            keyboard_authorized: false,
+            keyboard_enabled: false,
+            keyboard_active: false,
+            keyboard_modifiers: 0,
+            keyboard_pressed: Vec::new(),
             mouse_pressed: [false; 3],
             last_mouse_move: None,
             pending_mouse_move: None,
@@ -512,6 +795,38 @@ mod tests {
         assert!(desktop.request.is_none());
         assert!(desktop.image.is_none());
         assert_eq!(desktop.network_status, "Sin conexión");
+    }
+
+    #[test]
+    fn unattended_session_enables_viewer_controls_only_while_connected() {
+        let ctx = egui::Context::default();
+        let mut desktop = desktop_without_monitor_events();
+        desktop.role = Some(SessionRole::Viewer);
+        let (unused_tx, _unused_rx) = mpsc::channel();
+        desktop.connection = Some(network::host(
+            Ipv4Addr::LOCALHOST,
+            0,
+            unused_tx,
+            ctx.clone(),
+        ));
+        desktop
+            .network_sender
+            .send(network::Event::UnattendedSession)
+            .unwrap();
+        desktop.process_events(&ctx);
+        assert!(desktop.clipboard_enabled);
+        assert!(desktop.mouse_enabled);
+        assert!(desktop.keyboard_enabled);
+
+        desktop.disconnect();
+        desktop
+            .network_sender
+            .send(network::Event::UnattendedSession)
+            .unwrap();
+        desktop.process_events(&ctx);
+        assert!(!desktop.clipboard_enabled);
+        assert!(!desktop.mouse_enabled);
+        assert!(!desktop.keyboard_enabled);
     }
 
     #[test]

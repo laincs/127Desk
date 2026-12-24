@@ -107,6 +107,7 @@ impl Desktop {
                     .add_enabled(
                         self.connection.is_none()
                             && !self.busy
+                            && self.unattended.is_none()
                             && !self.monitors.is_empty()
                             && !self.addresses.is_empty(),
                         primary("Crear invitación"),
@@ -166,6 +167,7 @@ impl Desktop {
                     "Permitir portapapeles de texto",
                 );
                 ui.checkbox(&mut self.request_mouse, "Permitir control del mouse");
+                ui.checkbox(&mut self.request_keyboard, "Permitir teclado remoto");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.add(primary("Aceptar")).clicked() {
@@ -173,6 +175,7 @@ impl Desktop {
                             accepted: true,
                             clipboard: self.request_clipboard,
                             mouse: self.request_mouse,
+                            keyboard: self.request_keyboard,
                         }) {
                             self.error =
                                 Some(format!("La solicitud ya no está disponible: {error}"));
@@ -190,6 +193,64 @@ impl Desktop {
         })
     }
 
+    fn unattended_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        card(ui, |ui| {
+            ui.label(RichText::new("Acceso desatendido").strong());
+            if self.unattended.is_none() {
+                label(ui, "Una contraseña dará control completo sin aprobación. Guárdala en un lugar seguro.");
+                ui.add_enabled_ui(self.connection.is_none() && !self.busy, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut *self.setup_password)
+                            .password(true)
+                            .hint_text("Contraseña (mínimo 12 bytes)")
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Carpeta para archivos").clicked() {
+                            if let Some(directory) = rfd::FileDialog::new().pick_folder() {
+                                self.download_directory = Some(directory);
+                            }
+                        }
+                        if let Some(directory) = &self.download_directory {
+                            label(ui, &directory.display().to_string());
+                        } else {
+                            label(ui, "Selecciona una carpeta.");
+                        }
+                    });
+                    if ui.button("Activar acceso desatendido").clicked() {
+                        self.enable_unattended(ctx);
+                    }
+                });
+            } else {
+                label(
+                    ui,
+                    "Activado: la invitación y la contraseña permiten control completo.",
+                );
+                let mut autostart = self.autostart_enabled;
+                if ui
+                    .checkbox(&mut autostart, "Iniciar con mi sesión de usuario")
+                    .changed()
+                {
+                    self.set_autostart(autostart);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if self.connection.is_none() && ui.button("Iniciar escucha").clicked() {
+                        self.start_unattended(ctx);
+                    }
+                    if self.tray.is_some() && ui.button("Ocultar en bandeja").clicked() {
+                        self.hide_in_tray(ctx);
+                    }
+                    if self.tray.is_none() && ui.button("Reintentar bandeja").clicked() {
+                        self.tray_attempted = false;
+                    }
+                    if ui.button("Desactivar acceso desatendido").clicked() {
+                        self.disable_unattended();
+                    }
+                });
+            }
+        });
+    }
+
     fn connect_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> egui::Response {
         card(ui, |ui| {
             ui.set_min_height(260.0);
@@ -204,6 +265,13 @@ impl Desktop {
                 egui::TextEdit::singleline(&mut self.remote_invitation)
                     .password(true)
                     .hint_text("Pega la invitación")
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_enabled(
+                self.connection.is_none(),
+                egui::TextEdit::singleline(&mut *self.remote_password)
+                    .password(true)
+                    .hint_text("Contraseña de acceso desatendido (si corresponde)")
                     .desired_width(ui.available_width()),
             );
             ui.add_space(12.0);
@@ -312,6 +380,16 @@ impl Desktop {
                         self.release_mouse();
                     }
                 }
+                if self.keyboard_authorized {
+                    if ui
+                        .checkbox(&mut self.keyboard_enabled, "Controlar teclado")
+                        .changed()
+                        && !self.keyboard_enabled
+                    {
+                        self.release_keyboard();
+                    }
+                    label(ui, "Haz clic en la pantalla para escribir.");
+                }
                 if ui.button("Enviar archivo").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_title("Seleccionar archivo para enviar")
@@ -324,11 +402,21 @@ impl Desktop {
                         }
                     }
                 }
-            } else if self.mouse_authorized && ui.button("Revocar control del mouse").clicked() {
-                if let Some(connection) = &self.connection {
-                    match connection.revoke_mouse() {
-                        Ok(()) => self.mouse_authorized = false,
-                        Err(error) => self.error = Some(error),
+            } else {
+                if self.mouse_authorized && ui.button("Revocar control del mouse").clicked() {
+                    if let Some(connection) = &self.connection {
+                        match connection.revoke_mouse() {
+                            Ok(()) => self.mouse_authorized = false,
+                            Err(error) => self.error = Some(error),
+                        }
+                    }
+                }
+                if self.keyboard_authorized && ui.button("Revocar teclado").clicked() {
+                    if let Some(connection) = &self.connection {
+                        match connection.revoke_keyboard() {
+                            Ok(()) => self.keyboard_authorized = false,
+                            Err(error) => self.error = Some(error),
+                        }
                     }
                 }
             }
@@ -379,6 +467,193 @@ impl Desktop {
         }
     }
 
+    fn hide_in_tray(&mut self, ctx: &egui::Context) {
+        match super::tray::Tray::ensure_available() {
+            Ok(()) if self.tray.is_some() => {
+                self.window_hidden = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            Ok(()) => self.error = Some("La bandeja no está activa".into()),
+            Err(error) => {
+                self.tray = None;
+                self.error = Some(error);
+                self.window_hidden = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
+        }
+    }
+
+    fn release_keyboard(&mut self) {
+        if self.keyboard_active {
+            if let Some(connection) = &self.connection {
+                if let Err(error) = connection.keyboard_release() {
+                    self.error = Some(error);
+                    self.disconnect();
+                }
+            }
+        }
+        self.keyboard_active = false;
+        self.keyboard_modifiers = 0;
+        self.keyboard_pressed.clear();
+    }
+
+    fn remote_keyboard(&mut self, ui: &egui::Ui, response: &egui::Response) {
+        if !self.keyboard_enabled || !self.keyboard_authorized {
+            return;
+        }
+        if response.clicked() {
+            response.request_focus();
+        }
+        if !response.has_focus() || !ui.input(|input| input.focused) {
+            self.release_keyboard();
+            return;
+        }
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        self.keyboard_active = true;
+        let events = ui.input(|input| input.events.clone());
+        let mut skip_next_text = false;
+        for event in events {
+            if std::mem::take(&mut skip_next_text) && matches!(&event, egui::Event::Text(_)) {
+                continue;
+            }
+            let result = match event {
+                egui::Event::Text(text) if !text.is_empty() => self
+                    .connection
+                    .as_ref()
+                    .ok_or_else(|| "No hay una sesión activa".to_owned())
+                    .and_then(|connection| connection.keyboard_text(text)),
+                event @ (egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)) => {
+                    let key = match event {
+                        egui::Event::Copy => egui::Key::C,
+                        egui::Event::Cut => egui::Key::X,
+                        egui::Event::Paste(_) => egui::Key::V,
+                        _ => unreachable!(),
+                    };
+                    let modifiers = ui.input(|input| input.modifiers);
+                    let flags =
+                        1 | (u8::from(modifiers.alt) << 1) | (u8::from(modifiers.shift) << 2);
+                    let result = self
+                        .connection
+                        .as_ref()
+                        .ok_or_else(|| "No hay una sesión activa".to_owned())
+                        .and_then(|connection| {
+                            if flags != self.keyboard_modifiers {
+                                connection.keyboard_modifiers(flags)?;
+                            }
+                            connection.keyboard_key(key, true)?;
+                            connection.keyboard_key(key, false)
+                        });
+                    if result.is_ok() {
+                        self.keyboard_modifiers = flags;
+                    }
+                    result
+                }
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    let special = matches!(
+                        key,
+                        egui::Key::ArrowDown
+                            | egui::Key::ArrowLeft
+                            | egui::Key::ArrowRight
+                            | egui::Key::ArrowUp
+                            | egui::Key::Escape
+                            | egui::Key::Tab
+                            | egui::Key::Backspace
+                            | egui::Key::Enter
+                            | egui::Key::Insert
+                            | egui::Key::Delete
+                            | egui::Key::Home
+                            | egui::Key::End
+                            | egui::Key::PageUp
+                            | egui::Key::PageDown
+                            | egui::Key::F1
+                            | egui::Key::F2
+                            | egui::Key::F3
+                            | egui::Key::F4
+                            | egui::Key::F5
+                            | egui::Key::F6
+                            | egui::Key::F7
+                            | egui::Key::F8
+                            | egui::Key::F9
+                            | egui::Key::F10
+                            | egui::Key::F11
+                            | egui::Key::F12
+                    );
+                    if crate::remote_keyboard::map_key(key).is_none()
+                        || !(special
+                            || (pressed && (modifiers.ctrl || modifiers.alt))
+                            || (!pressed && self.keyboard_pressed.contains(&key)))
+                    {
+                        continue;
+                    }
+                    skip_next_text = pressed && !special && (modifiers.ctrl || modifiers.alt);
+                    let flags = u8::from(modifiers.ctrl)
+                        | (u8::from(modifiers.alt) << 1)
+                        | (u8::from(modifiers.shift) << 2);
+                    let result = self
+                        .connection
+                        .as_ref()
+                        .ok_or_else(|| "No hay una sesión activa".to_owned())
+                        .and_then(|connection| {
+                            if flags != self.keyboard_modifiers {
+                                connection.keyboard_modifiers(flags)?;
+                            }
+                            connection.keyboard_key(key, pressed)
+                        });
+                    if result.is_ok() {
+                        self.keyboard_modifiers = flags;
+                        if pressed && !self.keyboard_pressed.contains(&key) {
+                            self.keyboard_pressed.push(key);
+                        } else if !pressed {
+                            self.keyboard_pressed.retain(|held| *held != key);
+                        }
+                    }
+                    result
+                }
+                egui::Event::WindowFocused(false) => {
+                    self.release_keyboard();
+                    return;
+                }
+                _ => continue,
+            };
+            if let Err(error) = result {
+                self.error = Some(error);
+                self.disconnect();
+                return;
+            }
+        }
+        let modifiers = ui.input(|input| input.modifiers);
+        let flags = u8::from(modifiers.ctrl)
+            | (u8::from(modifiers.alt) << 1)
+            | (u8::from(modifiers.shift) << 2);
+        if flags != self.keyboard_modifiers {
+            let result = self
+                .connection
+                .as_ref()
+                .ok_or_else(|| "No hay una sesión activa".to_owned())
+                .and_then(|connection| connection.keyboard_modifiers(flags));
+            if let Err(error) = result {
+                self.error = Some(error);
+                self.disconnect();
+            } else {
+                self.keyboard_modifiers = flags;
+            }
+        }
+    }
     fn remote_pointer(&mut self, ui: &egui::Ui, rect: egui::Rect) {
         if !self.mouse_enabled || !self.mouse_authorized {
             return;
@@ -391,6 +666,7 @@ impl Desktop {
                 {
                     self.pending_mouse_move = Some(pointer_coordinates(rect, pos));
                 }
+                egui::Event::PointerMoved(_) => self.pending_mouse_move = None,
                 egui::Event::PointerButton {
                     pos,
                     button,
@@ -440,31 +716,30 @@ impl Desktop {
                             ui.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
                         }
                     }
-                    if let Some((x, y)) = self.pending_mouse_move {
-                        let now = std::time::Instant::now();
-                        let remaining =
-                            self.last_mouse_move
-                                .map_or(std::time::Duration::ZERO, |last| {
-                                    std::time::Duration::from_millis(50)
-                                        .saturating_sub(now.duration_since(last))
-                                });
-                        if remaining.is_zero() {
-                            if let Some(connection) = &self.connection {
-                                if let Err(error) = connection.mouse_move(x, y) {
-                                    self.error = Some(error);
-                                    self.disconnect();
-                                    return;
-                                }
-                            }
-                            self.pending_mouse_move = None;
-                            self.last_mouse_move = Some(now);
-                        } else {
-                            ui.ctx().request_repaint_after(remaining);
-                        }
-                    }
                 }
                 egui::Event::WindowFocused(false) => self.release_mouse(),
                 _ => {}
+            }
+        }
+        if let Some((x, y)) = self.pending_mouse_move {
+            let now = std::time::Instant::now();
+            let remaining = self
+                .last_mouse_move
+                .map_or(std::time::Duration::ZERO, |last| {
+                    std::time::Duration::from_millis(50).saturating_sub(now.duration_since(last))
+                });
+            if remaining.is_zero() {
+                if let Some(connection) = &self.connection {
+                    if let Err(error) = connection.mouse_move(x, y) {
+                        self.error = Some(error);
+                        self.disconnect();
+                        return;
+                    }
+                }
+                self.pending_mouse_move = None;
+                self.last_mouse_move = Some(now);
+            } else {
+                ui.ctx().request_repaint_after(remaining);
             }
         }
     }
@@ -482,6 +757,76 @@ fn pointer_coordinates(rect: egui::Rect, pos: egui::Pos2) -> (u16, u16) {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_events(ctx);
+
+        if self.unattended.is_some() && !self.tray_attempted {
+            self.tray_attempted = true;
+            match super::tray::Tray::new(ctx) {
+                Ok(tray) => {
+                    self.tray = Some(tray);
+                }
+                Err(error) => {
+                    self.error = Some(error);
+                    self.start_in_tray = false;
+                }
+            }
+        }
+        if self.start_in_tray && self.tray.is_some() && !self.invitation.is_empty() {
+            self.hide_in_tray(ctx);
+            self.start_in_tray = false;
+        }
+        let action = match self.tray.as_ref().map(|tray| tray.poll()) {
+            Some(Ok(action)) => action,
+            Some(Err(error)) => {
+                self.error = Some(error);
+                self.tray = None;
+                if self.window_hidden {
+                    self.window_hidden = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                }
+                None
+            }
+            None => None,
+        };
+        match action {
+            Some(super::tray::Action::Show) => {
+                self.window_hidden = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Some(super::tray::Action::Disable) => {
+                self.window_hidden = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.disable_unattended();
+            }
+            Some(super::tray::Action::Quit) => {
+                self.exit_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            None => {}
+        }
+        if ctx.input(|input| input.viewport().close_requested())
+            && self.tray.is_some()
+            && !self.exit_requested
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_in_tray(ctx);
+        }
+        if self.tray.is_some() {
+            if self.tray_checked.elapsed() >= std::time::Duration::from_secs(5) {
+                self.tray_checked = std::time::Instant::now();
+                if let Err(error) = super::tray::Tray::ensure_available() {
+                    self.tray = None;
+                    self.error = Some(error);
+                    if self.window_hidden {
+                        self.window_hidden = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
 
         egui::TopBottomPanel::top("header")
             .frame(
@@ -526,6 +871,7 @@ impl eframe::App for Desktop {
                                 ui.add_space(12.0);
                                 let response = display_image(ui, image);
                                 self.remote_pointer(ui, response.rect);
+                                self.remote_keyboard(ui, &response);
                             } else {
                                 ui.add_space(20.0);
                                 label(ui, &self.network_status);
@@ -533,6 +879,8 @@ impl eframe::App for Desktop {
                         });
                     } else {
                         self.home_cards(ui, ctx);
+                        ui.add_space(12.0);
+                        self.unattended_card(ui, ctx);
                         if self.connection.is_some() {
                             ui.add_space(12.0);
                             self.clipboard_controls(ui);
@@ -568,6 +916,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keyboard_control_remains_visible_without_mouse_permission() {
+        let ctx = egui::Context::default();
+        let mut desktop = super::super::tests::desktop_without_monitor_events();
+        desktop.role = Some(SessionRole::Viewer);
+        desktop.features_available = true;
+        desktop.keyboard_authorized = true;
+        desktop.mouse_authorized = false;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| desktop.feature_controls(ui));
+        });
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text == "Controlar teclado"
+        )));
+    }
+
+    #[test]
     fn pointer_coordinates_follow_and_clamp_to_image() {
         let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(200.0, 100.0));
         assert_eq!(pointer_coordinates(rect, rect.min), (0, 0));
@@ -576,6 +941,47 @@ mod tests {
             pointer_coordinates(rect, egui::pos2(-10.0, 200.0)),
             (0, u16::MAX)
         );
+    }
+
+    #[test]
+    fn pointer_motion_flushes_without_wheel_and_after_throttling() {
+        let ctx = egui::Context::default();
+        let mut desktop = super::super::tests::desktop_without_monitor_events();
+        desktop.mouse_authorized = true;
+        desktop.mouse_enabled = true;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0));
+        let input = |events| egui::RawInput {
+            screen_rect: Some(rect),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(
+            input(vec![egui::Event::PointerMoved(egui::pos2(20.0, 30.0))]),
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| desktop.remote_pointer(ui, rect));
+            },
+        );
+        assert!(desktop.pending_mouse_move.is_none());
+        assert!(desktop.last_mouse_move.is_some());
+
+        desktop.last_mouse_move =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        let _ = ctx.run(
+            input(vec![egui::Event::PointerMoved(egui::pos2(40.0, 60.0))]),
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| desktop.remote_pointer(ui, rect));
+            },
+        );
+        assert_eq!(
+            desktop.pending_mouse_move,
+            Some(pointer_coordinates(rect, egui::pos2(40.0, 60.0)))
+        );
+        desktop.last_mouse_move =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(100));
+        let _ = ctx.run(input(vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| desktop.remote_pointer(ui, rect));
+        });
+        assert!(desktop.pending_mouse_move.is_none());
     }
 
     fn card_rects(width: f32, populated: bool) -> [egui::Rect; 2] {
