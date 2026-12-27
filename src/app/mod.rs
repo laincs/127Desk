@@ -63,6 +63,7 @@ pub(crate) struct Desktop {
     monitor_pending: bool,
     monitor_list_pending: bool,
     monitor_error: Option<String>,
+    viewer_controls_open: bool,
     clipboard_authorized: bool,
     clipboard_available: bool,
     clipboard_error: Option<String>,
@@ -154,6 +155,7 @@ impl Desktop {
             monitor_pending: false,
             monitor_list_pending: false,
             monitor_error: None,
+            viewer_controls_open: false,
             clipboard_authorized: false,
             clipboard_available: false,
             clipboard_error: None,
@@ -644,6 +646,7 @@ impl Desktop {
                     self.monitor_pending = false;
                     self.monitor_list_pending = false;
                     self.monitor_error = None;
+                    self.viewer_controls_open = false;
                     self.clipboard_authorized = false;
                     self.clipboard_available = false;
                     self.clipboard_error = None;
@@ -763,6 +766,7 @@ mod tests {
             monitor_pending: false,
             monitor_list_pending: false,
             monitor_error: None,
+            viewer_controls_open: false,
             clipboard_authorized: false,
             clipboard_available: false,
             clipboard_error: None,

@@ -85,6 +85,11 @@ approving the request, and the viewer enables **Controlar mouse**. The host can
 revoke control during the session. On Linux, mouse control requires X11;
 Wayland is not supported.
 
+In the viewer, open **Controles** to access the monitor, mouse, keyboard and
+file options. The remote screen fits the available window while preserving its
+aspect ratio. With mouse control enabled, use the wheel over the remote image
+to scroll on the host.
+
 For experimental keyboard control, the host selects **Permitir teclado remoto**,
 and the viewer enables **Controlar teclado** and clicks the remote screen.
 Control is released when the remote screen loses focus and may be revoked by

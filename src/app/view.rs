@@ -422,6 +422,8 @@ impl Desktop {
                 .unwrap_or_else(|| "No disponible".into());
             ui.add_enabled_ui(!self.monitor_pending && !self.monitor_list_pending, |ui| {
                 egui::ComboBox::from_id_salt("remote-monitor")
+                    .width(180.0)
+                    .truncate()
                     .selected_text(name)
                     .show_ui(ui, |ui| {
                         for (index, monitor) in self.remote_monitors.iter().enumerate() {
@@ -761,7 +763,7 @@ impl Desktop {
             }
         }
     }
-    fn remote_pointer(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+    fn remote_pointer(&mut self, ui: &egui::Ui, rect: egui::Rect, image_hovered: bool) {
         if !self.mouse_enabled || !self.mouse_authorized {
             return;
         }
@@ -769,7 +771,8 @@ impl Desktop {
         for event in events {
             match event {
                 egui::Event::PointerMoved(pos)
-                    if rect.contains(pos) || self.mouse_pressed.iter().any(|pressed| *pressed) =>
+                    if (image_hovered && rect.contains(pos))
+                        || self.mouse_pressed.iter().any(|pressed| *pressed) =>
                 {
                     self.pending_mouse_move = Some(pointer_coordinates(rect, pos));
                 }
@@ -786,7 +789,9 @@ impl Desktop {
                         egui::PointerButton::Middle => 2,
                         _ => continue,
                     };
-                    if (pressed && rect.contains(pos)) || (!pressed && self.mouse_pressed[index]) {
+                    if (pressed && image_hovered && rect.contains(pos))
+                        || (!pressed && self.mouse_pressed[index])
+                    {
                         let (x, y) = pointer_coordinates(rect, pos);
                         if let Some(connection) = &self.connection {
                             let result = connection
@@ -805,7 +810,7 @@ impl Desktop {
                 }
                 egui::Event::MouseWheel { delta, .. } if delta.y != 0.0 => {
                     if let Some(pos) = ui.input(|input| input.pointer.hover_pos()) {
-                        if rect.contains(pos) {
+                        if image_hovered && rect.contains(pos) {
                             let (x, y) = pointer_coordinates(rect, pos);
                             let steps = if delta.y > 0.0 { -1 } else { 1 };
                             if let Some(connection) = &self.connection {
@@ -848,6 +853,78 @@ impl Desktop {
             } else {
                 ui.ctx().request_repaint_after(remaining);
             }
+        }
+    }
+
+    fn viewer_session(&mut self, ui: &mut egui::Ui) -> Option<egui::Rect> {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(self.viewer_controls_open, "Controles")
+                .clicked()
+            {
+                self.viewer_controls_open = !self.viewer_controls_open;
+            }
+            if ui.button("Desconectar").clicked() {
+                self.disconnect();
+            }
+            let status = self
+                .error
+                .as_deref()
+                .or(self.monitor_error.as_deref())
+                .or(self.clipboard_error.as_deref())
+                .or((!self.transfer_status.is_empty()).then_some(self.transfer_status.as_str()))
+                .unwrap_or(&self.network_status);
+            ui.add(egui::Label::new(RichText::new(status).color(MUTED)).truncate())
+                .on_hover_text(status);
+        });
+
+        if self.viewer_controls_open {
+            let mut open = true;
+            egui::Window::new("Controles")
+                .id(egui::Id::new("viewer-controls"))
+                .open(&mut open)
+                .default_pos(egui::pos2(8.0, 38.0))
+                .default_width(340.0)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.ctx().content_rect().height() - 100.0).max(100.0))
+                        .show(ui, |ui| {
+                            self.monitor_controls(ui);
+                            self.feature_controls(ui);
+                            self.clipboard_controls(ui);
+                        });
+                });
+            self.viewer_controls_open = open;
+        }
+
+        let available = ui.available_size().max(egui::Vec2::ZERO);
+        let (space, _) = ui.allocate_exact_size(available, egui::Sense::hover());
+        if let Some(image) = self.image.clone() {
+            let size = image.size_vec2();
+            let scale = (space.width() / size.x).min(space.height() / size.y);
+            if scale <= 0.0 {
+                return None;
+            }
+            let rect = egui::Rect::from_center_size(space.center(), size * scale);
+            let response = ui.put(
+                rect,
+                egui::Image::new(&image)
+                    .fit_to_exact_size(rect.size())
+                    .sense(egui::Sense::click_and_drag()),
+            );
+            self.remote_pointer(ui, response.rect, response.contains_pointer());
+            self.remote_keyboard(ui, &response);
+            Some(response.rect)
+        } else {
+            ui.painter().text(
+                space.center(),
+                egui::Align2::CENTER_CENTER,
+                &self.network_status,
+                egui::TextStyle::Body.resolve(ui.style()),
+                MUTED,
+            );
+            None
         }
     }
 }
@@ -935,99 +1012,79 @@ impl eframe::App for Desktop {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
 
-        egui::TopBottomPanel::top("header")
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(24, 14))
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+        if self.role != Some(SessionRole::Viewer) {
+            egui::TopBottomPanel::top("header")
+                .frame(
                     egui::Frame::new()
-                        .fill(RED)
-                        .corner_radius(5)
-                        .inner_margin(egui::Margin::symmetric(7, 4))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("127").strong().color(Color32::WHITE));
-                        });
-                    ui.label(RichText::new("127Desk").strong().size(18.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&self.network_status).size(13.0).color(MUTED),
+                        .fill(PANEL)
+                        .inner_margin(egui::Margin::symmetric(24, 14))
+                        .stroke(Stroke::new(1.0_f32, BORDER)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        egui::Frame::new()
+                            .fill(RED)
+                            .corner_radius(5)
+                            .inner_margin(egui::Margin::symmetric(7, 4))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("127").strong().color(Color32::WHITE));
+                            });
+                        ui.label(RichText::new("127Desk").strong().size(18.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&self.network_status).size(13.0).color(MUTED),
+                                )
+                                .truncate(),
                             )
-                            .truncate(),
-                        )
-                        .on_hover_text(&self.network_status);
+                            .on_hover_text(&self.network_status);
+                        });
                     });
                 });
-            });
+        }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(24))
+            .frame(egui::Frame::new().fill(BG).inner_margin(
+                if self.role == Some(SessionRole::Viewer) {
+                    0
+                } else {
+                    24
+                },
+            ))
             .show(ctx, |ui| {
+                if self.role == Some(SessionRole::Viewer) {
+                    self.viewer_session(ui);
+                    return;
+                }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     constrain_content_width(ui);
-                    ui.heading(
-                        RichText::new(if self.role == Some(SessionRole::Viewer) {
-                            "Sesión remota"
-                        } else {
-                            "Escritorio remoto"
-                        })
-                        .size(24.0),
+                    ui.heading(RichText::new("Escritorio remoto").size(24.0));
+                    label(
+                        ui,
+                        "Comparte tu pantalla o conéctate a otro equipo de tu red.",
                     );
-                    if self.role != Some(SessionRole::Viewer) {
-                        label(
-                            ui,
-                            "Comparte tu pantalla o conéctate a otro equipo de tu red.",
-                        );
-                    }
                     ui.add_space(10.0);
 
-                    if self.role == Some(SessionRole::Viewer) {
+                    self.home_cards(ui, ctx);
+                    ui.add_space(12.0);
+                    self.unattended_card(ui, ctx);
+                    if self.connection.is_some() {
+                        ui.add_space(12.0);
                         card(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Pantalla remota").strong().size(18.0));
-                                if ui.button("Desconectar").clicked() {
-                                    self.disconnect();
-                                }
-                            });
+                            ui.label(RichText::new("Sesión actual").strong());
                             self.clipboard_controls(ui);
                             self.feature_controls(ui);
-                            self.monitor_controls(ui);
-                            if let Some(image) = &self.image {
-                                ui.add_space(12.0);
-                                let response = display_image(ui, image);
-                                self.remote_pointer(ui, response.rect);
-                                self.remote_keyboard(ui, &response);
-                            } else {
-                                ui.add_space(20.0);
-                                label(ui, &self.network_status);
+                            if ui.button("Desconectar").clicked() {
+                                self.disconnect();
                             }
                         });
-                    } else {
-                        self.home_cards(ui, ctx);
-                        ui.add_space(12.0);
-                        self.unattended_card(ui, ctx);
-                        if self.connection.is_some() {
-                            ui.add_space(12.0);
-                            card(ui, |ui| {
-                                ui.label(RichText::new("Sesión actual").strong());
-                                self.clipboard_controls(ui);
-                                self.feature_controls(ui);
-                                if ui.button("Desconectar").clicked() {
-                                    self.disconnect();
-                                }
-                            });
-                        }
-                        if let Some(image) = &self.image {
-                            ui.add_space(16.0);
-                            card(ui, |ui| {
-                                eyebrow(ui, "VISTA PREVIA");
-                                display_image(ui, image);
-                            });
-                        }
+                    }
+                    if let Some(image) = &self.image {
+                        ui.add_space(16.0);
+                        card(ui, |ui| {
+                            eyebrow(ui, "VISTA PREVIA");
+                            display_image(ui, image);
+                        });
                     }
 
                     if self.busy {
@@ -1090,7 +1147,8 @@ mod tests {
         let _ = ctx.run(
             input(vec![egui::Event::PointerMoved(egui::pos2(20.0, 30.0))]),
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| desktop.remote_pointer(ui, rect));
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| desktop.remote_pointer(ui, rect, true));
             },
         );
         assert!(desktop.pending_mouse_move.is_none());
@@ -1101,7 +1159,8 @@ mod tests {
         let _ = ctx.run(
             input(vec![egui::Event::PointerMoved(egui::pos2(40.0, 60.0))]),
             |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| desktop.remote_pointer(ui, rect));
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| desktop.remote_pointer(ui, rect, true));
             },
         );
         assert_eq!(
@@ -1111,9 +1170,236 @@ mod tests {
         desktop.last_mouse_move =
             Some(std::time::Instant::now() - std::time::Duration::from_millis(100));
         let _ = ctx.run(input(vec![]), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| desktop.remote_pointer(ui, rect));
+            egui::CentralPanel::default().show(ctx, |ui| desktop.remote_pointer(ui, rect, true));
         });
         assert!(desktop.pending_mouse_move.is_none());
+    }
+
+    #[test]
+    fn remote_view_fits_window_and_uses_at_least_ninety_percent_for_matching_screens() {
+        for size in [[1280.0, 720.0], [1920.0, 1080.0]] {
+            let ctx = egui::Context::default();
+            configure_theme(&ctx);
+            let mut desktop = super::super::tests::desktop_without_monitor_events();
+            desktop.image = Some(ctx.load_texture(
+                "remote-test",
+                egui::ColorImage::filled([160, 90], Color32::BLACK),
+                Default::default(),
+            ));
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+            let mut rect = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(window),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new())
+                        .show(ctx, |ui| rect = desktop.viewer_session(ui));
+                },
+            );
+            let rect = rect.unwrap();
+            assert!(window.contains_rect(rect), "{rect:?}");
+            assert!(rect.width() >= size[0] * 0.9, "{rect:?}");
+            assert!(rect.height() >= size[1] * 0.9, "{rect:?}");
+            assert!(rect.area() >= window.area() * 0.9, "{rect:?}");
+            assert!((rect.width() / rect.height() - 16.0 / 9.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn viewer_handles_wheel_over_remote_image() {
+        let ctx = egui::Context::default();
+        let mut desktop = super::super::tests::desktop_without_monitor_events();
+        desktop.mouse_authorized = true;
+        desktop.image = Some(ctx.load_texture(
+            "remote-wheel-test",
+            egui::ColorImage::filled([160, 90], Color32::BLACK),
+            Default::default(),
+        ));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let input = |events| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(
+            input(vec![egui::Event::PointerMoved(egui::pos2(640.0, 360.0))]),
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new())
+                    .show(ctx, |ui| {
+                        desktop.viewer_session(ui);
+                    });
+            },
+        );
+        desktop.mouse_enabled = true;
+        let _ = ctx.run(
+            input(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -1.0),
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new())
+                    .show(ctx, |ui| {
+                        desktop.viewer_session(ui);
+                    });
+            },
+        );
+        assert!(desktop.last_mouse_move.is_some());
+    }
+
+    #[test]
+    fn open_controls_do_not_send_wheel_events_to_remote_screen() {
+        let ctx = egui::Context::default();
+        configure_theme(&ctx);
+        let mut desktop = super::super::tests::desktop_without_monitor_events();
+        desktop.role = Some(SessionRole::Viewer);
+        desktop.features_available = true;
+        desktop.mouse_authorized = true;
+        desktop.mouse_enabled = true;
+        desktop.image = Some(ctx.load_texture(
+            "remote-menu-test",
+            egui::ColorImage::filled([160, 90], Color32::BLACK),
+            Default::default(),
+        ));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new())
+                        .show(ctx, |ui| {
+                            desktop.viewer_session(ui);
+                        });
+                },
+            )
+        };
+        let _ = frame(vec![]);
+        let _ = frame(vec![egui::Event::PointerMoved(egui::pos2(40.0, 15.0))]);
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(40.0, 15.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(40.0, 15.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let output = frame(vec![]);
+        assert!(
+            output.shapes.iter().any(|shape| matches!(
+                &shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text == "Controlar mouse"
+            )),
+            "shapes: {:?}",
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some((text.galley.job.text.as_str(), text.pos)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        );
+        let _ = frame(vec![
+            egui::Event::PointerMoved(egui::pos2(40.0, 48.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -1.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(desktop.last_mouse_move.is_none());
+    }
+
+    #[test]
+    fn monitor_selector_opens_inside_controls() {
+        let ctx = egui::Context::default();
+        let mut desktop = super::super::tests::desktop_without_monitor_events();
+        desktop.viewer_controls_open = true;
+        desktop.remote_monitor = Some(0);
+        desktop.remote_monitors = vec![
+            crate::capture::MonitorInfo {
+                id: 0,
+                name: "Principal".into(),
+            },
+            crate::capture::MonitorInfo {
+                id: 1,
+                name: "Secundaria".into(),
+            },
+        ];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        desktop.viewer_session(ui);
+                    });
+                },
+            )
+        };
+        let _ = frame(vec![]);
+        let output = frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "1: Principal" => {
+                    Some(text.pos + egui::vec2(5.0, 5.0))
+                }
+                _ => None,
+            })
+            .expect("No se encontró el selector de pantalla");
+        let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let output = frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "2: Secundaria" => {
+                    Some(text.pos + egui::vec2(5.0, 5.0))
+                }
+                _ => None,
+            })
+            .expect("No se abrió la lista de pantallas");
+        let _ = frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let _ = frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(
+            desktop.monitor_error.as_deref(),
+            Some("No hay una sesión activa")
+        );
     }
 
     fn card_rects(width: f32, populated: bool) -> [egui::Rect; 2] {
